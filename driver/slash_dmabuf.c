@@ -22,10 +22,10 @@
  * and mmap the BAR for direct MMIO register access.
  *
  * Only userspace mmap is supported.  Kernel-side device attachments
- * (the normal dma-buf import path) are intentionally rejected because
- * a PCI BAR is I/O memory, not DMA-able system RAM.  The dma-buf
- * framework is used here solely for its fd-based lifetime management
- * and mmap infrastructure.
+ * (the normal dma-buf import path) are not implemented.  PCI BAR memory
+ * can support P2P, but needs a separate peer mapping implementation.  The
+ * dma-buf framework is used here solely for its fd-based lifetime
+ * management and mmap infrastructure.
  *
  * Cache attribute selection:
  *   - **Prefetchable BARs** → write-combine mapping (pgprot_writecombine).
@@ -40,8 +40,11 @@
 
 #include "slash.h"
 #include "slash_compat.h"
+#include "slash_pcie.h"
 
+#include <linux/atomic.h>
 #include <linux/err.h>
+#include <linux/lockdep.h>
 #include <linux/mm.h>
 #include <linux/pci.h>
 #include <linux/printk.h>
@@ -50,22 +53,26 @@
 /**
  * struct slash_bar_dmabuf_data - Private data attached to each BAR dma-buf.
  * @bar_number: Which PCI BAR (0-5) this dma-buf represents.
- * @len:        Size of the BAR region in bytes.
+ * @len:        Size of the exported BAR region (or P2P sub-range) in bytes.
+ * @offset:     Byte offset within the BAR (0 for whole-BAR exports).
+ * @region:     Owning PF3 P2P window for range exports, or NULL for legacy
+ *              PF2 BAR exports.  Held via kref_get(&region->ref).
  * @pdev:       PCI device owning the BAR.  Held via pci_dev_get()
  *              for the lifetime of this struct.
  */
 struct slash_bar_dmabuf_data {
     int bar_number;
     resource_size_t len;
+    resource_size_t offset;
+    struct slash_p2p_region *region;
 
     struct pci_dev *pdev;
 };
 
 /*
  * We only support userspace mmaps of the BAR; importing into other
- * devices is intentionally rejected because a PCI BAR is not system
- * memory — it cannot be scatter-gathered or DMA-mapped by another
- * device.
+ * devices is intentionally rejected: peer attachment mapping is not
+ * implemented.  hipHostRegisterIoMemory uses the userspace VMA instead.
  */
 static int slash_bar_dmabuf_attach(struct dma_buf *dmabuf, struct dma_buf_attachment *attach)
 {
@@ -143,16 +150,40 @@ static const struct vm_operations_struct slash_bar_dmabuf_vm_ops = {
     .fault = slash_bar_dmabuf_fault,
 };
 
+static void slash_p2p_dmabuf_vma_open(struct vm_area_struct *vma)
+{
+    struct slash_bar_dmabuf_data *priv = vma->vm_private_data;
+
+    if (priv && priv->region)
+        atomic_inc(&priv->region->active_mmaps);
+}
+
+static void slash_p2p_dmabuf_vma_close(struct vm_area_struct *vma)
+{
+    struct slash_bar_dmabuf_data *priv = vma->vm_private_data;
+
+    if (priv && priv->region)
+        atomic_dec(&priv->region->active_mmaps);
+}
+
+/*
+ * P2P VMAs install PFNs eagerly via io_remap_pfn_range() so GPU registration
+ * (hipHostRegisterIoMemory / follow_pfn) succeeds immediately; no .fault
+ * handler is needed.  .open/.close track live mappings for diagnostics.
+ */
+static const struct vm_operations_struct slash_p2p_dmabuf_vm_ops = {
+    .open  = slash_p2p_dmabuf_vma_open,
+    .close = slash_p2p_dmabuf_vma_close,
+};
+
 /**
- * slash_bar_dmabuf_mmap() - Set up a BAR region for fault-based mapping.
+ * slash_bar_dmabuf_mmap() - Set up a BAR or P2P range mapping.
  * @dmabuf: The BAR dma-buf being mapped.
  * @vma:    The VMA describing the mapping request.
  *
- * Configures the VMA with appropriate flags, cache attributes, and a
- * custom vm_operations_struct whose .fault handler uses vmf_insert_pfn()
- * to lazily insert PFNs on first access.  This avoids
- * io_remap_pfn_range() and its CAP_SYS_RAWIO requirement, allowing
- * unprivileged userspace to mmap BAR regions.
+ * Legacy PF2 BAR exports configure a fault-based mapping via vmf_insert_pfn().
+ * PF3 P2P range exports install PFNs eagerly via io_remap_pfn_range() so
+ * peer GPU registration can resolve PFNs without touching pages first.
  *
  * Cache attribute selection:
  *   - Prefetchable BAR → write-combine (pgprot_writecombine): allows
@@ -166,15 +197,22 @@ static int slash_bar_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *
 {
     struct slash_bar_dmabuf_data *priv = dmabuf->priv;
     unsigned long size = vma->vm_end - vma->vm_start;
-    u64 offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
+    u64 offset;
     bool wc;
 
-    /* Ensure the requested range lies fully within the BAR. */
+    if (!size)
+        return -EINVAL;
+
+    if (vma->vm_pgoff > (priv->len >> PAGE_SHIFT))
+        return -EINVAL;
+    offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
+
+    /* Ensure the requested range lies fully within the exported region. */
     if (offset > priv->len || size > priv->len - offset)
         return -EINVAL;
 
     /*
-     * VM_PFNMAP    — raw PFN mapping, required for vmf_insert_pfn().
+     * VM_PFNMAP    — raw PFN mapping, required for vmf_insert_pfn()/io_remap_pfn_range().
      * VM_IO        — I/O memory (blocks /proc/pid/mem, core dump).
      * VM_DONTDUMP  — explicit core-dump exclusion (redundant w/ VM_IO).
      * VM_DONTEXPAND — prevents mremap beyond BAR boundary.
@@ -183,6 +221,42 @@ static int slash_bar_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *
      */
     slash_vm_flags_set(vma, VM_PFNMAP | VM_IO | VM_DONTDUMP |
                             VM_DONTEXPAND | VM_DONTCOPY);
+
+    if (priv->region) {
+        struct slash_p2p_region *region = priv->region;
+        int err;
+
+        if (!(vma->vm_flags & VM_SHARED))
+            return -EINVAL;
+
+        wc = region->prefetchable;
+        vma->vm_page_prot = wc ? pgprot_writecombine(vma->vm_page_prot)
+                               : pgprot_device(vma->vm_page_prot);
+
+        mutex_lock(&region->lock);
+        if (region->dead) {
+            err = -ENODEV;
+        } else {
+            unsigned long pfn =
+                (region->start + priv->offset + offset) >> PAGE_SHIFT;
+
+            err = io_remap_pfn_range(vma, vma->vm_start, pfn, size,
+                                     vma->vm_page_prot);
+            if (!err) {
+                vma->vm_ops = &slash_p2p_dmabuf_vm_ops;
+                vma->vm_private_data = priv;
+                atomic_inc(&region->active_mmaps);
+            }
+        }
+        mutex_unlock(&region->lock);
+
+        if (!err)
+            dev_dbg(&priv->pdev->dev,
+                    "slash: mmap P2P BAR%d wc=%d off=0x%llx len=0x%lx (eager)\n",
+                    priv->bar_number, wc,
+                    (unsigned long long)(priv->offset + offset), size);
+        return err;
+    }
 
     wc = !!(pci_resource_flags(priv->pdev, priv->bar_number) & IORESOURCE_PREFETCH);
     vma->vm_page_prot = wc ? pgprot_writecombine(vma->vm_page_prot)
@@ -202,8 +276,8 @@ static int slash_bar_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *
  * slash_bar_dmabuf_release() - Free resources when all references are dropped.
  * @dmabuf: The BAR dma-buf being released.
  *
- * Drops the PCI device reference taken in slash_bar_dmabuf_create()
- * and frees the private data.
+ * Drops the PCI device reference (and P2P region reference if applicable)
+ * taken during export and frees the private data.
  */
 static void slash_bar_dmabuf_release(struct dma_buf *dmabuf)
 {
@@ -212,6 +286,10 @@ static void slash_bar_dmabuf_release(struct dma_buf *dmabuf)
     dev_dbg(&priv->pdev->dev, "slash: dmabuf release (BAR%d)\n", priv->bar_number);
 
     pci_dev_put(priv->pdev);
+    if (priv->region) {
+        atomic_dec(&priv->region->active_exports);
+        slash_p2p_region_put(priv->region);
+    }
     kfree(priv);
 }
 
@@ -224,19 +302,9 @@ static const struct dma_buf_ops slash_bar_dmabuf_ops = {
     .release       = slash_bar_dmabuf_release,
 };
 
-/**
- * slash_bar_dmabuf_create() - Export a PCI BAR as a dma-buf.
- * @pdev:       PCI device owning the BAR.
- * @bar_number: BAR index (0-5).  Must be present and MMIO.
- *
- * Allocates private state, takes a reference on @pdev, and registers a
- * dma-buf exporter.  The DEFINE_DMA_BUF_EXPORT_INFO macro initializes
- * the export info struct with sensible defaults; we override ops, size,
- * flags, priv, and exp_name.
- *
- * Return: Pointer to the new dma_buf on success, ERR_PTR on failure.
- */
-struct dma_buf *slash_bar_dmabuf_create(struct pci_dev *pdev, int bar_number)
+static struct dma_buf *slash_bar_dmabuf_export(struct pci_dev *pdev, int bar_number,
+                                               u64 offset, u64 length,
+                                               struct slash_p2p_region *region)
 {
     long err;
     resource_size_t len;
@@ -248,16 +316,24 @@ struct dma_buf *slash_bar_dmabuf_create(struct pci_dev *pdev, int bar_number)
         dev_err(&pdev->dev, "slash: invalid BAR %d\n", bar_number);
         return ERR_PTR(-EINVAL);
     }
-    if (!pci_resource_start(pdev, bar_number)) {
-        dev_err(&pdev->dev, "slash: BAR%d not present\n", bar_number);
-        return ERR_PTR(-ENODEV);
-    }
-    if ((pci_resource_flags(pdev, bar_number) & IORESOURCE_MEM) == 0) {
-        dev_err(&pdev->dev, "slash: BAR%d is not MMIO\n", bar_number);
-        return ERR_PTR(-ENODEV);
-    }
 
-    len = pci_resource_len(pdev, bar_number);
+    if (region) {
+        len = region->len;
+        if (!length || !IS_ALIGNED(offset, PAGE_SIZE) ||
+            !IS_ALIGNED(length, PAGE_SIZE) || offset > len || length > len - offset)
+            return ERR_PTR(-EINVAL);
+        len = length;
+    } else {
+        if (!pci_resource_start(pdev, bar_number)) {
+            dev_err(&pdev->dev, "slash: BAR%d not present\n", bar_number);
+            return ERR_PTR(-ENODEV);
+        }
+        if ((pci_resource_flags(pdev, bar_number) & IORESOURCE_MEM) == 0) {
+            dev_err(&pdev->dev, "slash: BAR%d is not MMIO\n", bar_number);
+            return ERR_PTR(-ENODEV);
+        }
+        len = pci_resource_len(pdev, bar_number);
+    }
 
     dev_dbg(&pdev->dev, "slash: exporting BAR%d as dma-buf (size=%pa)\n", bar_number, &len);
 
@@ -269,6 +345,12 @@ struct dma_buf *slash_bar_dmabuf_create(struct pci_dev *pdev, int bar_number)
 
     priv->bar_number = bar_number;
     priv->len = len;
+    priv->offset = offset;
+    priv->region = region;
+    if (region) {
+        kref_get(&region->ref);
+        atomic_inc(&region->active_exports);
+    }
     /* Hold a PCI device reference for the lifetime of the dma-buf. */
     priv->pdev = pci_dev_get(pdev);
 
@@ -285,14 +367,33 @@ struct dma_buf *slash_bar_dmabuf_create(struct pci_dev *pdev, int bar_number)
         goto err_free_priv;
     }
 
-    dev_info(&pdev->dev, "slash: BAR%d exported as dma-buf (size=%pa)\n", bar_number, &len);
+    if (!region)
+        dev_info(&pdev->dev, "slash: BAR%d exported as dma-buf (size=%pa)\n", bar_number, &len);
     return dmabuf;
 
 err_free_priv:
     pci_dev_put(priv->pdev);
+    if (region) {
+        atomic_dec(&region->active_exports);
+        slash_p2p_region_put(region);
+    }
     kfree(priv);
 
     return ERR_PTR(err);
+}
+
+struct dma_buf *slash_bar_dmabuf_create(struct pci_dev *pdev, int bar_number)
+{
+    return slash_bar_dmabuf_export(pdev, bar_number, 0, 0, NULL);
+}
+
+struct dma_buf *slash_bar_dmabuf_create_range(struct slash_p2p_region *region,
+                                              u64 offset, u64 length)
+{
+    lockdep_assert_held(&region->lock);
+    if (region->dead)
+        return ERR_PTR(-ENODEV);
+    return slash_bar_dmabuf_export(region->pdev, region->bar, offset, length, region);
 }
 
 /**

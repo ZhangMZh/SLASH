@@ -58,12 +58,123 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
+#define SLASH_HOTPLUG_MAX_BRIDGES 16
+
+struct slash_hotplug_bridge_slot {
+    int domain;
+    unsigned int bus_nr;
+};
+
 struct slash_hotplug_device {
     struct cdev cdev;
     struct device *device;
 };
 
 static struct slash_hotplug_device slash_hotplug_device;
+
+/*
+ * Downstream bus numbers whose endpoints were removed or SBR-reset through
+ * /dev/slash_hotplug.  Protected by pci_lock_rescan_remove().
+ */
+static struct slash_hotplug_bridge_slot slash_hotplug_pending_bridges[SLASH_HOTPLUG_MAX_BRIDGES];
+static unsigned int slash_hotplug_pending_bridge_count;
+
+/* Caller must hold pci_lock_rescan_remove(). */
+static void slash_hotplug_track_bridge_locked(struct pci_bus *bus)
+{
+    int domain;
+    unsigned int bus_nr;
+    unsigned int i;
+
+    if (!bus || !bus->self || bus->self->hdr_type != PCI_HEADER_TYPE_BRIDGE)
+        return;
+
+    domain = pci_domain_nr(bus);
+    bus_nr = bus->number;
+
+    for (i = 0; i < slash_hotplug_pending_bridge_count; ++i) {
+        if (slash_hotplug_pending_bridges[i].domain == domain &&
+            slash_hotplug_pending_bridges[i].bus_nr == bus_nr)
+            return;
+    }
+
+    if (slash_hotplug_pending_bridge_count >= SLASH_HOTPLUG_MAX_BRIDGES) {
+        pr_warn("slash_hotplug: pending bridge table full; cannot track %04x:%02x\n",
+                domain, bus_nr);
+        return;
+    }
+
+    slash_hotplug_pending_bridges[slash_hotplug_pending_bridge_count].domain = domain;
+    slash_hotplug_pending_bridges[slash_hotplug_pending_bridge_count].bus_nr = bus_nr;
+    slash_hotplug_pending_bridge_count++;
+    pr_info("slash_hotplug: tracking bridge %s (bus %04x:%02x) for window resize on rescan\n",
+            pci_name(bus->self), domain, bus_nr);
+}
+
+/*
+ * Program a PCIe bridge's prefetchable memory window hardware registers to
+ * match bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW].
+ *
+ * __pci_bus_assign_resources() only calls pci_setup_bridge() when
+ * !pci_is_enabled(bridge).  Active root ports bound to pcieport are already
+ * enabled, so after releasing and reassigning the prefetchable memory window
+ * we must update the hardware Base/Limit/Upper32 registers before probing
+ * newly discovered downstream endpoints.
+ */
+static void slash_hotplug_program_bridge_pref_mem(struct pci_dev *bridge)
+{
+    struct resource *res = &bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+    struct pci_bus_region region;
+    bool is_64bit = (res->flags & IORESOURCE_MEM_64) != 0;
+    u32 l, bu = 0, lu = 0;
+
+    if ((res->flags & (IORESOURCE_MEM | IORESOURCE_PREFETCH)) !=
+        (IORESOURCE_MEM | IORESOURCE_PREFETCH))
+        return;
+
+    if (res->parent) {
+        pcibios_resource_to_bus(bridge->bus, &region, res);
+        l = (u32)((region.start >> 16) & 0xfff0U);
+        l |= (u32)(region.end & 0xfff00000U);
+        if (is_64bit) {
+            bu = upper_32_bits(region.start);
+            lu = upper_32_bits(region.end);
+        }
+
+        /*
+         * Disable prefetchable window decoding while updating Base/Limit so
+         * no transient partial window is ever active.
+         */
+        if (is_64bit)
+            pci_write_config_dword(bridge, PCI_PREF_LIMIT_UPPER32, 0);
+        pci_write_config_dword(bridge, PCI_PREF_MEMORY_BASE, 0x0000fff0U);
+
+        if (is_64bit && lu) {
+            pci_write_config_dword(bridge, PCI_PREF_BASE_UPPER32, bu);
+            pci_write_config_dword(bridge, PCI_PREF_MEMORY_BASE, l);
+            pci_write_config_dword(bridge, PCI_PREF_LIMIT_UPPER32, lu);
+        } else {
+            if (is_64bit) {
+                pci_write_config_dword(bridge, PCI_PREF_BASE_UPPER32, 0);
+                pci_write_config_dword(bridge, PCI_PREF_LIMIT_UPPER32, 0);
+            }
+            pci_write_config_dword(bridge, PCI_PREF_MEMORY_BASE, l);
+        }
+
+        pr_info("slash_hotplug: rescan: programmed bridge %s pref mem window %pR (bus 0x%llx-0x%llx)\n",
+                pci_name(bridge), res,
+                (unsigned long long)region.start,
+                (unsigned long long)region.end);
+    } else {
+        if (is_64bit) {
+            pci_write_config_dword(bridge, PCI_PREF_LIMIT_UPPER32, 0);
+            pci_write_config_dword(bridge, PCI_PREF_BASE_UPPER32, 0);
+        }
+        pci_write_config_dword(bridge, PCI_PREF_MEMORY_BASE, 0x0000fff0U);
+        pr_info("slash_hotplug: rescan: bridge %s pref mem window left disabled (no downstream pref mem)\n",
+                pci_name(bridge));
+    }
+}
 
 /**
  * slash_hotplug_copy_request() - Copy and sanitize a hotplug request from userspace.
@@ -141,27 +252,103 @@ static int slash_hotplug_get_pci_dev(const char *bdf, struct pci_dev **pdev_out)
 /**
  * slash_hotplug_handle_rescan() - Rescan all PCI root buses.
  *
- * Discovers any new or reconfigured devices on every root bus.
+ * Discovers any new or reconfigured devices on every root bus.  For any
+ * SLASH upstream bridge whose subordinate bus is currently empty (after
+ * REMOVE / TOGGLE_SBR), releases its 64-bit prefetchable memory window so
+ * the kernel can resize it to fit reconfigured BAR layouts (e.g., switching
+ * from a 32 GiB single-window shell to a 64 GiB dual-window P2P shell) and
+ * programs the bridge's hardware Base/Limit registers before probing drivers.
  *
  * Return: Always 0.
  */
 static int slash_hotplug_handle_rescan(void)
 {
+    struct pci_dev *resized_bridges[SLASH_HOTPLUG_MAX_BRIDGES];
+    unsigned int resized_count = 0;
     struct pci_bus *bus;
     int bus_count = 0;
+    unsigned int i, keep = 0;
 
     pr_info("slash_hotplug: rescan: acquiring pci_lock_rescan_remove\n");
     pci_lock_rescan_remove();
 
-    list_for_each_entry(bus, &pci_root_buses, node) {
-        pr_info("slash_hotplug: rescan: scanning root bus %04x:%02x\n",
-                pci_domain_nr(bus), bus->number);
-        pci_rescan_bus(bus);
-        bus_count++;
+    for (i = 0; i < slash_hotplug_pending_bridge_count; ++i) {
+        struct pci_bus *sub = pci_find_bus(slash_hotplug_pending_bridges[i].domain,
+                                           slash_hotplug_pending_bridges[i].bus_nr);
+        struct pci_dev *bridge;
+        struct resource *res;
+
+        if (!sub || !sub->self || sub->self->hdr_type != PCI_HEADER_TYPE_BRIDGE)
+            continue;
+
+        bridge = sub->self;
+        if (!list_empty(&sub->devices) || !list_empty(&sub->children))
+            continue;
+
+        res = &bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+        if ((res->flags & (IORESOURCE_MEM | IORESOURCE_PREFETCH)) !=
+            (IORESOURCE_MEM | IORESOURCE_PREFETCH))
+            continue;
+        if (res->child) {
+            pr_warn("slash_hotplug: rescan: bridge %s pref mem window still has child resource; skipping resize\n",
+                    pci_name(bridge));
+            continue;
+        }
+
+        if (res->parent) {
+            pr_info("slash_hotplug: rescan: releasing pref mem window %pR on empty bridge %s for resize\n",
+                    res, pci_name(bridge));
+            pci_release_resource(bridge, PCI_BRIDGE_PREF_MEM_WINDOW);
+        }
+
+        resized_bridges[resized_count++] = pci_dev_get(bridge);
     }
 
+    if (resized_count > 0) {
+        list_for_each_entry(bus, &pci_root_buses, node) {
+            pr_info("slash_hotplug: rescan: scanning root bus %04x:%02x (resize path)\n",
+                    pci_domain_nr(bus), bus->number);
+            pci_scan_child_bus(bus);
+            bus_count++;
+        }
+
+        list_for_each_entry(bus, &pci_root_buses, node)
+            pci_assign_unassigned_bus_resources(bus);
+
+        for (i = 0; i < resized_count; ++i)
+            slash_hotplug_program_bridge_pref_mem(resized_bridges[i]);
+
+        list_for_each_entry(bus, &pci_root_buses, node)
+            pci_bus_add_devices(bus);
+    } else {
+        list_for_each_entry(bus, &pci_root_buses, node) {
+            pr_info("slash_hotplug: rescan: scanning root bus %04x:%02x\n",
+                    pci_domain_nr(bus), bus->number);
+            pci_rescan_bus(bus);
+            bus_count++;
+        }
+    }
+
+    /*
+     * Retain tracked bridges whose subordinate bus is still empty so a
+     * subsequent retry RESCAN still programs the hardware window once the
+     * FPGA finishes booting.
+     */
+    for (i = 0; i < slash_hotplug_pending_bridge_count; ++i) {
+        struct pci_bus *sub = pci_find_bus(slash_hotplug_pending_bridges[i].domain,
+                                           slash_hotplug_pending_bridges[i].bus_nr);
+        if (sub && sub->self && list_empty(&sub->devices) && list_empty(&sub->children))
+            slash_hotplug_pending_bridges[keep++] = slash_hotplug_pending_bridges[i];
+    }
+    slash_hotplug_pending_bridge_count = keep;
+
     pci_unlock_rescan_remove();
-    pr_info("slash_hotplug: rescan: complete (%d root bus(es) scanned)\n", bus_count);
+
+    for (i = 0; i < resized_count; ++i)
+        pci_dev_put(resized_bridges[i]);
+
+    pr_info("slash_hotplug: rescan: complete (%d root bus(es) scanned, %u bridge(s) resized)\n",
+            bus_count, resized_count);
 
     return 0;
 }
@@ -198,6 +385,8 @@ static int slash_hotplug_handle_remove(const char *bdf)
 
     pr_info("slash_hotplug: remove: acquiring pci_lock_rescan_remove\n");
     pci_lock_rescan_remove();
+
+    slash_hotplug_track_bridge_locked(pdev->bus);
 
     pr_info("slash_hotplug: remove: clearing bus master for %s\n", pci_name(pdev));
     pci_clear_master(pdev);
@@ -269,6 +458,7 @@ static int slash_hotplug_handle_toggle_sbr(const char *bdf)
         pr_err("slash_hotplug: toggle_sbr: no upstream bridge for %s\n", bdf);
         return -ENODEV;
     }
+    slash_hotplug_track_bridge_locked(ep_bus);
     bridge = pci_dev_get(ep_bus->self);
     pci_unlock_rescan_remove();
 
@@ -500,6 +690,10 @@ int slash_hotplug_init(void)
 
 void slash_hotplug_exit(void)
 {
+    pci_lock_rescan_remove();
+    slash_hotplug_pending_bridge_count = 0;
+    pci_unlock_rescan_remove();
+
     slash_chrdev_del(&slash_hotplug_device.cdev,
                      slash_hotplug_device.device);
     slash_hotplug_device.device = NULL;

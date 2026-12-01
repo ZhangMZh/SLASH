@@ -2374,9 +2374,9 @@ static uint16_t client_handle_request_device_hotplug_op(
             }
 
             bool any_removed = false;
-            for (uint8_t func = 0; func < 3; func++) {
+            for (int func = 3; func >= 0; func--) {
                 char pf_bdf[VRTD_PCI_BDF_LEN];
-                if (pci_bdf_set_function(d->pci_info.bdf, func, pf_bdf) != 0) {
+                if (pci_bdf_set_function(d->pci_info.bdf, (uint8_t)func, pf_bdf) != 0) {
                     LOG(LOG_ERR, "hotplug_op: %s: failed to construct PF%u BDF from %s",
                         vrtd_hotplug_op_to_string(req_body->op),
                         (unsigned int)func, d->pci_info.bdf);
@@ -2395,7 +2395,9 @@ static uint16_t client_handle_request_device_hotplug_op(
                     }
                     return hotplug_errno_to_vrtd_ret(err);
                 }
-                any_removed = true;
+                if (ret == 0) {
+                    any_removed = true;
+                }
             }
 
             device_ptr_array_rm_by_reference(&client->state->devices, d);

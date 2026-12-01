@@ -24,6 +24,8 @@
 
 extern "C" {
 #include "reset.h"
+#include "device.h"
+#include "hotplug.h"
 }
 
 TEST(ResetShellTest, ShellBootPartitionMapsKnownShells) {
@@ -124,4 +126,23 @@ TEST(ResetShellTest, JtagBlocksShellSwitchResetOnlyWhenResetWouldBeRequired) {
         VRTD_SHELL_SERVICE, VRTD_SHELL_SERVICE, true));
     EXPECT_FALSE(shell_switch_blocked_by_jtag(
         VRTD_SHELL_SERVICE, VRTD_SHELL_COMPUTE, false));
+}
+
+TEST(ResetShellTest, MissingHotplugDoesNotDropTrackedDevice) {
+    auto devices = device_ptr_array_init();
+    auto *d = static_cast<struct device *>(calloc(1, sizeof(struct device)));
+    ASSERT_NE(d, nullptr);
+    strcpy(d->pci_info.bdf, "0000:25:00.2");
+    ASSERT_EQ(device_ptr_array_push(&devices, d), 0);
+
+    auto *saved = g_hotplug;
+    g_hotplug = nullptr;
+    auto result = reset_with_ami_partition_progress(d, &devices, 1, nullptr, nullptr);
+    g_hotplug = saved;
+
+    EXPECT_EQ(result, VRTD_RET_INTERNAL_ERROR);
+    EXPECT_EQ(devices.len, 1u);
+    if (devices.len == 1)
+        EXPECT_EQ(devices.d[0], d);
+    device_ptr_array_free(&devices);
 }

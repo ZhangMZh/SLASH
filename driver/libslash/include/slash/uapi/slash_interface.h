@@ -176,6 +176,61 @@ struct slash_ioctl_device_info {
 /** Retrieve PCI identity strings and IDs for the device. */
 #define SLASH_CTLDEV_IOCTL_GET_DEVICE_INFO _IOWR('v', 0x32, struct slash_ioctl_device_info)
 
+/** Maximum number of PF3 P2P HBM ingress windows (BAR2/NoC0 and BAR4/NoC1). */
+#define SLASH_P2P_MAX_INGRESS 2
+
+/**
+ * @brief Privileged PF3 HBM range export through the PF2 control node.
+ *
+ * \@hbm_addr is an FPGA AXI address (within [0x4000000000, 0x4800000000)),
+ * NOT a host physical address.  The caller must retain its HBM allocation
+ * and prevent reset/reprogram for the full GPU registration lifetime; the
+ * returned dma-buf fd does not own the daemon allocation.
+ *
+ * \@ingress selects the CPM5 NoC ingress window:
+ *   - 0 = PF3 BAR2 / CPM_PCIE_NOC_0
+ *   - 1 = PF3 BAR4 / CPM_PCIE_NOC_1
+ * Both windows alias the same 32 GiB HBM and are independent of QDMA MM
+ * channels.  \@reserved must be zero.  Only O_CLOEXEC is accepted in
+ * \@flags.  Requests must be page-aligned, non-empty, and contained within
+ * a single 1 GiB HBM bank.  mmap offsets are relative to the exported range;
+ * the ioctl returns the dma-buf fd.
+ */
+struct slash_ioctl_p2p_range {
+    __u32 size;
+    __u32 flags;
+    __u64 hbm_addr;
+    __u64 length;
+    __u32 ingress;
+    __u32 reserved;
+};
+#define SLASH_IOCTL_P2P_RANGE_MIN_SIZE \
+    SLASH_OFFSETOFEND(struct slash_ioctl_p2p_range, reserved)
+#define SLASH_CTLDEV_IOCTL_GET_P2P_RANGE_FD \
+    _IOWR('v', 0x33, struct slash_ioctl_p2p_range)
+
+/**
+ * @brief Query PF3 P2P window readiness, geometry, and active mapping counts.
+ *
+ * \@ingress_mask has bit i set iff ingress window i is bound and live
+ * (bit 0 = BAR2/NoC0, bit 1 = BAR4/NoC1).  A value of 0 indicates PF3 P2P
+ * is currently unavailable on this card.
+ */
+struct slash_ioctl_p2p_info {
+    __u32 size;
+    __u32 ingress_mask;
+    __u64 hbm_base;
+    __u64 hbm_size;
+    __u64 bank_size;
+    __u64 bar_len[SLASH_P2P_MAX_INGRESS];
+    __u32 active_exports[SLASH_P2P_MAX_INGRESS];
+    __u32 active_mmaps[SLASH_P2P_MAX_INGRESS];
+};
+#define SLASH_IOCTL_P2P_INFO_MIN_SIZE \
+    SLASH_OFFSETOFEND(struct slash_ioctl_p2p_info, size)
+#define SLASH_CTLDEV_IOCTL_GET_P2P_INFO \
+    _IOWR('v', 0x34, struct slash_ioctl_p2p_info)
+
 
 /* ─────────────────────────────────────────────────────────────────────
  * QDMA ioctls — DMA queue management

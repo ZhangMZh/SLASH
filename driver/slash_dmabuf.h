@@ -20,8 +20,8 @@
  * Provides a dma-buf wrapper around a PCI BAR so that userspace can
  * obtain a file descriptor and mmap the BAR for direct MMIO access.
  * Only userspace mmap is supported; kernel-side device attachment is
- * intentionally rejected because a PCI BAR is device I/O memory, not
- * system RAM.
+ * intentionally rejected: peer attachment mapping is not implemented.
+ * Userspace I/O-memory registration uses the mmap path instead.
  */
 
 #ifndef SLASH_DMABUF_H
@@ -29,6 +29,8 @@
 
 #include <linux/dma-buf.h>
 #include <linux/pci.h>
+
+struct slash_p2p_region;
 
 /**
  * slash_bar_dmabuf_create() - Export a PCI BAR as a dma-buf.
@@ -42,6 +44,20 @@
  * Return: Pointer to the new dma_buf on success, ERR_PTR on failure.
  */
 struct dma_buf *slash_bar_dmabuf_create(struct pci_dev *pdev, int bar_number);
+
+/**
+ * slash_bar_dmabuf_create_range() - Export a sub-range of a PF3 P2P BAR.
+ * @region: Live PF3 P2P window (caller must hold region->lock).
+ * @offset: Page-aligned byte offset within the BAR.
+ * @length: Page-aligned non-zero byte length within the BAR.
+ *
+ * The returned dma-buf owns a reference on @region and installs PFNs
+ * eagerly on mmap via io_remap_pfn_range() for hipHostRegisterIoMemory().
+ *
+ * Return: Pointer to the new dma_buf on success, ERR_PTR on failure.
+ */
+struct dma_buf *slash_bar_dmabuf_create_range(struct slash_p2p_region *region,
+                                              u64 offset, u64 length);
 
 /**
  * slash_bar_dmabuf_destroy() - Release a BAR dma-buf.

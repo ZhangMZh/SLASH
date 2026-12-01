@@ -25,7 +25,40 @@
 #ifndef SLASH_PCIE_H
 #define SLASH_PCIE_H
 
+#include <linux/atomic.h>
 #include <linux/init.h>
+#include <linux/kref.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+
+struct dma_buf;
+struct slash_ioctl_p2p_info;
+
+/**
+ * struct slash_p2p_region - State for one PF3 P2P HBM BAR window.
+ *
+ * The PF3 PCI binding and each exported range dma-buf own a kref.
+ * A reference preserves this software object, not hardware across
+ * reset/unbind.
+ */
+struct slash_p2p_region {
+    struct kref ref;
+    struct mutex lock;
+    struct pci_dev *pdev;
+    unsigned int bar;
+    resource_size_t start;
+    resource_size_t len;
+    bool prefetchable;
+    bool dead;
+    atomic_t active_exports;
+    atomic_t active_mmaps;
+};
+
+void slash_p2p_region_put(struct slash_p2p_region *region);
+struct dma_buf *slash_pcie_export_p2p(struct pci_dev *pf2,
+                                      u64 hbm_addr, u64 length, u32 ingress);
+void slash_pcie_get_p2p_info(struct pci_dev *pf2,
+                             struct slash_ioctl_p2p_info *info);
 
 /**
  * slash_pcie_init() - Register the SLASH PCI driver with the kernel.

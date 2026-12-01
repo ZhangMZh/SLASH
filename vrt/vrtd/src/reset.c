@@ -443,12 +443,13 @@ uint16_t reset_with_ami_partition_progress(
 )
 {
     /*
-     * Step 1: Compute BDF (Bus:Device.Function) strings for all three PFs.
+     * Step 1: Compute BDF (Bus:Device.Function) strings for all four PFs.
      * All PFs share the same bus:device but have different function numbers.
      */
     char pf0_bdf[VRTD_PCI_BDF_LEN] = {0};
     char pf1_bdf[VRTD_PCI_BDF_LEN] = {0};
     char pf2_bdf[VRTD_PCI_BDF_LEN] = {0};
+    char pf3_bdf[VRTD_PCI_BDF_LEN] = {0};
 
     struct ami_device *ami_device = NULL;
 
@@ -470,6 +471,16 @@ uint16_t reset_with_ami_partition_progress(
     ret = pci_bdf_set_function(device->pci_info.bdf, 2, pf2_bdf);
     if (ret != 0) {
         LOG(LOG_ERR, "reset_with_ami: failed to compute PF2 BDF from %s", device->pci_info.bdf);
+        return VRTD_RET_INTERNAL_ERROR;
+    }
+    ret = pci_bdf_set_function(device->pci_info.bdf, 3, pf3_bdf);
+    if (ret != 0) {
+        LOG(LOG_ERR, "reset_with_ami: failed to compute PF3 BDF from %s", device->pci_info.bdf);
+        return VRTD_RET_INTERNAL_ERROR;
+    }
+
+    if (g_hotplug == NULL) {
+        LOG(LOG_ERR, "reset_with_ami: hotplug handle not available (is slash_hotplug loaded?)");
         return VRTD_RET_INTERNAL_ERROR;
     }
 
@@ -590,7 +601,8 @@ uint16_t reset_with_ami_partition_progress(
     ami_dev_delete(&ami_device);
 
     /*
-     * Step 7: Remove ALL three PFs from the Linux PCI subsystem.
+     * Step 7: Remove ALL four PFs from the Linux PCI subsystem in reverse
+     * order (PF3 -> PF2 -> PF1 -> PF0) so function 0 is removed last.
      *
      * Every PF must be removed before we toggle SBR on the upstream bridge.
      * If any function remains bound while the bus is reset, the kernel may
@@ -598,36 +610,28 @@ uint16_t reset_with_ami_partition_progress(
      * which can cause machine checks or system hangs.
      *
      * ENODEV is tolerated because the firmware reconfiguration triggered in
-     * step 5 may have already caused the device to disappear from the bus.
+     * step 5 may have already caused the device to disappear from the bus
+     * (or an older 3-PF shell may not expose PF3).
      */
-    if (g_hotplug == NULL) {
-        LOG(LOG_ERR, "reset_with_ami: hotplug handle not available (is slash_hotplug loaded?)");
-        return VRTD_RET_INTERNAL_ERROR;
-    }
-
     reset_emit_progress(
         progress_cb,
         progress_ctx,
         VRTD_CFGMEM_PROGRAM_PHASE_REMOVING_PCIE
     );
 
-    ret = slash_hotplug_remove(g_hotplug, pf0_bdf);
-    LOG(LOG_INFO, "reset_with_ami: removed %s (ret=%d, errno=%d)", pf0_bdf, ret, errno);
-    if (ret != 0 && errno != ENODEV) {
-        LOG(LOG_ERR, "reset_with_ami: hotplug remove(%s) failed: %m", pf0_bdf);
-        return hotplug_errno_to_vrtd_ret(errno);
-    }
-    ret = slash_hotplug_remove(g_hotplug, pf1_bdf);
-    LOG(LOG_INFO, "reset_with_ami: removed %s (ret=%d, errno=%d)", pf1_bdf, ret, errno);
-    if (ret != 0 && errno != ENODEV) {
-        LOG(LOG_ERR, "reset_with_ami: hotplug remove(%s) failed: %m", pf1_bdf);
-        return hotplug_errno_to_vrtd_ret(errno);
-    }
-    ret = slash_hotplug_remove(g_hotplug, pf2_bdf);
-    LOG(LOG_INFO, "reset_with_ami: removed %s (ret=%d, errno=%d)", pf2_bdf, ret, errno);
-    if (ret != 0 && errno != ENODEV) {
-        LOG(LOG_ERR, "reset_with_ami: hotplug remove(%s) failed: %m", pf2_bdf);
-        return hotplug_errno_to_vrtd_ret(errno);
+    const char *const pfs_to_remove[4] = {pf3_bdf, pf2_bdf, pf1_bdf, pf0_bdf};
+    for (size_t i = 0; i < 4; ++i) {
+        errno = 0;
+        ret = slash_hotplug_remove(g_hotplug, pfs_to_remove[i]);
+        int err = errno;
+        LOG(LOG_INFO, "reset_with_ami: removed %s (ret=%d, errno=%d)",
+            pfs_to_remove[i], ret, err);
+        if (ret != 0 && err != ENODEV) {
+            errno = err;
+            LOG(LOG_ERR, "reset_with_ami: hotplug remove(%s) failed: %m",
+                pfs_to_remove[i]);
+            return hotplug_errno_to_vrtd_ret(err);
+        }
     }
 
     /*

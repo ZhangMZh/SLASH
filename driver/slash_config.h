@@ -52,6 +52,25 @@
 /** Physical function number for the control/BAR-access interface. */
 #define SLASH_PCIE_PF 2
 
+/* --- PCI identity for the P2P HBM target function (PF3) --- */
+
+/** PCI device ID for PF3 (compute shell inbound HBM aperture). */
+#define SLASH_P2P_DEVICE_ID 0x50C3
+/** Physical function number for the P2P target function. */
+#define SLASH_P2P_PF 3
+/** Primary P2P BAR (steered to CPM_PCIE_NOC_0). */
+#define SLASH_P2P_BAR 2
+/** Secondary P2P BAR (steered to CPM_PCIE_NOC_1). */
+#define SLASH_P2P_BAR_SECONDARY 4
+/** Number of supported PF3 P2P ingress windows. */
+#define SLASH_P2P_INGRESS_COUNT 2
+/** Device AXI base address of the 32 GiB HBM aperture. */
+#define SLASH_P2P_HBM_BASE 0x4000000000ULL
+/** Total HBM aperture size exposed per PF3 P2P BAR (32 GiB). */
+#define SLASH_P2P_HBM_SIZE 0x800000000ULL
+/** Single HBM pseudo-channel bank size (1 GiB). */
+#define SLASH_P2P_BANK_SIZE 0x40000000ULL
+
 /* --- PCI identity for the QDMA function (PF1) --- */
 
 /** AMD/Xilinx PCI vendor ID (same as control function). */

@@ -298,3 +298,92 @@ int slash_bar_file_close(struct slash_bar_file *bar_file) {
 void slash_bar_info_free(struct slash_ioctl_bar_info *bar_info) {
     free(bar_info);
 }
+
+int slash_p2p_info_read(struct slash_ctldev *ctldev,
+                        struct slash_ioctl_p2p_info *info) {
+    if (ctldev == NULL || info == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (ctldev->transport == SLASH_TRANSPORT_SOCKET) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    if (ctldev->transport != SLASH_TRANSPORT_IOCTL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    memset(info, 0, sizeof(*info));
+    info->size = sizeof(*info);
+    return ioctl(ctldev->fd, SLASH_CTLDEV_IOCTL_GET_P2P_INFO, info);
+}
+
+int slash_p2p_range_fd_open(struct slash_ctldev *ctldev, uint64_t hbm_addr,
+                            uint64_t length, uint32_t ingress, int flags) {
+    struct slash_ioctl_p2p_range req;
+
+    if (ctldev == NULL || length == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (ctldev->transport == SLASH_TRANSPORT_SOCKET) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    if (ctldev->transport != SLASH_TRANSPORT_IOCTL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if ((flags & ~O_CLOEXEC) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.size = sizeof(req);
+    req.flags = (uint32_t)flags;
+    req.hbm_addr = hbm_addr;
+    req.length = length;
+    req.ingress = ingress;
+    return ioctl(ctldev->fd, SLASH_CTLDEV_IOCTL_GET_P2P_RANGE_FD, &req);
+}
+
+struct slash_bar_file *slash_p2p_file_open(struct slash_ctldev *ctldev,
+                                           uint64_t hbm_addr, uint64_t length,
+                                           uint32_t ingress, int flags) {
+    struct slash_bar_file *bar_file;
+    int fd;
+
+    if (ctldev == NULL || length == 0 || length > (uint64_t)SIZE_MAX) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    fd = slash_p2p_range_fd_open(ctldev, hbm_addr, length, ingress, flags);
+    if (fd < 0) {
+        return NULL;
+    }
+
+    bar_file = calloc(1, sizeof(*bar_file));
+    if (bar_file == NULL) {
+        int saved = errno;
+        (void)close(fd);
+        errno = saved;
+        return NULL;
+    }
+
+    bar_file->fd = fd;
+    bar_file->len = (size_t)length;
+    bar_file->transport = ctldev->transport;
+    bar_file->map = mmap(NULL, bar_file->len, PROT_READ | PROT_WRITE,
+                         MAP_SHARED, bar_file->fd, 0);
+    if (bar_file->map == MAP_FAILED) {
+        int saved = errno;
+        (void)close(bar_file->fd);
+        free(bar_file);
+        errno = saved;
+        return NULL;
+    }
+    return bar_file;
+}

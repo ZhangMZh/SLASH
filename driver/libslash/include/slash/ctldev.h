@@ -164,6 +164,48 @@ struct slash_bar_file *slash_bar_file_open(struct slash_ctldev *ctldev, int bar_
 int slash_bar_file_close(struct slash_bar_file *bar_file);
 
 /**
+ * @brief Query PF3 P2P window readiness, geometry, and active mapping counts.
+ *
+ * Only supported on the real character-device (ioctl) transport; returns -1
+ * with errno=ENOTSUP on socket/mock transports.
+ *
+ * @param ctldev Open control device handle.
+ * @param info   Output struct populated by the kernel.
+ *
+ * @return 0 on success, -1 on failure with errno set.
+ */
+int slash_p2p_info_read(struct slash_ctldev *ctldev,
+                        struct slash_ioctl_p2p_info *info);
+
+/**
+ * @brief Export a PF3 P2P HBM range as a dma-buf file descriptor.
+ *
+ * Requires CAP_SYS_RAWIO.  Only supported on the real ioctl transport.
+ *
+ * @param ctldev   Open control device handle.
+ * @param hbm_addr Page-aligned FPGA HBM AXI address.
+ * @param length   Page-aligned non-zero byte length within one 1 GiB bank.
+ * @param ingress  CPM NoC ingress window (0 = BAR2/NoC0, 1 = BAR4/NoC1).
+ * @param flags    Only O_CLOEXEC is accepted.
+ *
+ * @return Non-negative dma-buf fd on success, -1 on failure with errno set.
+ */
+int slash_p2p_range_fd_open(struct slash_ctldev *ctldev, uint64_t hbm_addr,
+                            uint64_t length, uint32_t ingress, int flags);
+
+/**
+ * @brief Export and mmap a PF3 P2P HBM range ready for GPU registration.
+ *
+ * Wraps slash_p2p_range_fd_open() + mmap(PROT_READ|PROT_WRITE, MAP_SHARED).
+ * Close and unmap with slash_bar_file_close().
+ *
+ * @return Newly allocated handle on success, NULL on failure with errno set.
+ */
+struct slash_bar_file *slash_p2p_file_open(struct slash_ctldev *ctldev,
+                                           uint64_t hbm_addr, uint64_t length,
+                                           uint32_t ingress, int flags);
+
+/**
  * @brief Issue a DMA_BUF_IOCTL_SYNC on the BAR fd.
  *
  * @param bar_file Open BAR file handle.

@@ -21,17 +21,36 @@ def test_gen4_shell_preserves_all_host_functions(shell):
     assert config["CPM_PCIE0_TL_PF_ENABLE_REG"] == "4"
     for pf, device in enumerate(["50b4", "50c1", "50c2", "50c3"]):
         assert config[f"CPM_PCIE0_PF{pf}_CFG_DEV_ID"] == device
-    # Preserve the original PF3 declarations, including implicit BAR types.
-    for bar, address in [(0, "0x4000000000"), (2, "0x60000000000")]:
+    # PF2 MSI-X table/PBA moved to BAR2 in upstream #235.
+    assert config["CPM_PCIE0_PF2_MSIX_ENABLED"] == "1"
+    assert config["CPM_PCIE0_PF2_MSIX_CAP_TABLE_BIR"] == "BAR_3:2"
+    assert config["CPM_PCIE0_PF2_MSIX_CAP_PBA_BIR"] == "BAR_3:2"
+    # BAR0 is unchanged. Service retains its historical BAR2->DDR mapping;
+    # compute exposes dual-ingress HBM aliases on BAR2 (NoC0) and BAR4 (NoC1).
+    bars = [(0, "0x4000000000")]
+    if shell == "service":
+        bars.append((2, "0x60000000000"))
+    else:
+        bars.extend([(2, "0x0000004000000000"), (4, "0x0000004000000000")])
+    for bar, address in bars:
         prefix = f"CPM_PCIE0_PF3_BAR{bar}_QDMA_"
         assert config[prefix + "64BIT"] == "1"
-        assert prefix + "TYPE" not in config
         assert config[prefix + "PREFETCHABLE"] == "1"
         assert config[prefix + "SCALE"] == "Gigabytes"
         assert config[prefix + "SIZE"] == "32"
         assert config[f"CPM_PCIE0_PF3_PCIEBAR2AXIBAR_QDMA_{bar}"] == address
+        if shell == "compute" and bar in (2, 4):
+            assert config[prefix + "TYPE"] == "AXI_Bridge_Master"
+            assert config[prefix + "ENABLED"] == "1"
+            assert config[prefix + "STEERING"] == f"CPM_PCIE_NOC_{(bar - 2) // 2}"
+        else:
+            assert prefix + "TYPE" not in config
     assert config["CPM_PCIE0_PF3_BAR2_QDMA_ENABLED"] == "1"
     assert "CPM_PCIE0_PF3_BAR0_QDMA_ENABLED" not in config
+    if shell == "compute":
+        assert config["CPM_PCIE0_PF3_BAR5_QDMA_ENABLED"] == "0"
+    else:
+        assert config.get("CPM_PCIE0_PF3_BAR4_QDMA_ENABLED", "0") == "0"
     assert not any(key.startswith("CPM_PCIE1_") and key != "CPM_PCIE1_MODES"
                    for key in config)
     for old in ["gt_pciea1", "gt_refclk1", "PCIE1_GT", "pcie1_cfg_ext", "dma1_"]:

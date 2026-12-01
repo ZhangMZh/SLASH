@@ -50,4 +50,9 @@ add_slash_test(sock_transport_test sock_transport_test.cpp)
 add_slash_test(ctldev_test ctldev_test.cpp)
 add_slash_test(hotplug_test hotplug_test.cpp)
 add_slash_test(qdma_test qdma_test.cpp)
+add_slash_test(p2p_abi_test p2p_abi_test.cpp)
+add_slash_test(hotplug_errno_test hotplug_errno_test.cpp)
+# Compile the wrapper into this test so --wrap works with shared libslash too.
+target_sources(hotplug_errno_test PRIVATE ../src/hotplug.c)
+target_link_options(hotplug_errno_test PRIVATE -Wl,--wrap=ioctl -Wl,--wrap=slash_sock_request)
 

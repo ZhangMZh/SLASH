@@ -99,11 +99,8 @@ static int slash_hotplug_ioctl(struct slash_hotplug *hotplug, unsigned long op,
         rv = slash_sock_request(hotplug->fd, (uint32_t)op, arg, arg_len, NULL,
                                 0, NULL, 0, NULL, &hotplug->seq);
     } else if (hotplug->transport == SLASH_TRANSPORT_IOCTL) {
-        if (attach_bdf) {
-            rv = ioctl(hotplug->fd, op, arg);
-        } else {
-            rv = ioctl(hotplug->fd, op);
-        }
+        /* ioctl returns -1 with errno already set, unlike socket transport. */
+        return attach_bdf ? ioctl(hotplug->fd, op, arg) : ioctl(hotplug->fd, op);
     } else {
         rv = -EINVAL;
     }

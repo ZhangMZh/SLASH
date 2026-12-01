@@ -30,20 +30,29 @@
 
 #include "slash_pcie.h"
 
+#include <linux/bitops.h>
+#include <linux/build_bug.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/printk.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+
+#include <slash/uapi/slash_interface.h>
 
 #include "slash.h"
 #include "slash_ctldev.h"
+#include "slash_dmabuf.h"
 #include "slash_hotplug_driver.h"
 
 static int slash_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id);
 static void slash_pcie_remove(struct pci_dev *pdev);
 
-/* Match the SLASH control function (PF2): new 0x50C2, or legacy 0x50B6. */
+/* Match PF2 control (0x50C2 / legacy 0x50B6) and PF3 P2P target (0x50C3). */
 static const struct pci_device_id slash_pcie_ids[] = {
     {PCI_DEVICE(SLASH_PCIE_VENDOR_ID, SLASH_PCIE_DEVICE_ID)},
     {PCI_DEVICE(SLASH_PCIE_VENDOR_ID, SLASH_PCIE_DEVICE_ID_LEGACY)},
+    {PCI_DEVICE(SLASH_PCIE_VENDOR_ID, SLASH_P2P_DEVICE_ID)},
     {0,}
 };
 MODULE_DEVICE_TABLE(pci, slash_pcie_ids);
@@ -54,6 +63,253 @@ static struct pci_driver slash_pcie_driver = {
     .probe = slash_pcie_probe,
     .remove = slash_pcie_remove,
 };
+
+/* PF3 owns the binding; exported dma-bufs keep individual windows alive. */
+struct slash_p2p_device {
+    struct slash_p2p_region *regions[SLASH_P2P_INGRESS_COUNT];
+};
+
+static void slash_p2p_region_release(struct kref *ref)
+{
+    struct slash_p2p_region *region =
+        container_of(ref, struct slash_p2p_region, ref);
+
+    pci_dev_put(region->pdev);
+    mutex_destroy(&region->lock);
+    kfree(region);
+}
+
+void slash_p2p_region_put(struct slash_p2p_region *region)
+{
+    kref_put(&region->ref, slash_p2p_region_release);
+}
+
+static struct slash_p2p_region *slash_p2p_claim_region(struct pci_dev *pdev,
+                                                       unsigned int bar)
+{
+    struct slash_p2p_region *region;
+    unsigned long flags = pci_resource_flags(pdev, bar);
+    int err;
+
+    if (!(flags & IORESOURCE_MEM) ||
+        !pci_resource_start(pdev, bar) ||
+        pci_resource_len(pdev, bar) < SLASH_P2P_HBM_SIZE)
+        return ERR_PTR(-ENODEV);
+
+    region = kzalloc(sizeof(*region), GFP_KERNEL);
+    if (!region)
+        return ERR_PTR(-ENOMEM);
+
+    err = pci_request_region(pdev, bar, "slash_p2p");
+    if (err) {
+        kfree(region);
+        return ERR_PTR(err);
+    }
+
+    kref_init(&region->ref);
+    mutex_init(&region->lock);
+    region->pdev = pci_dev_get(pdev);
+    region->bar = bar;
+    region->start = pci_resource_start(pdev, bar);
+    region->len = pci_resource_len(pdev, bar);
+    region->prefetchable = !!(flags & IORESOURCE_PREFETCH);
+    atomic_set(&region->active_exports, 0);
+    atomic_set(&region->active_mmaps, 0);
+    return region;
+}
+
+static int slash_p2p_probe(struct pci_dev *pdev)
+{
+    struct slash_p2p_device *p2p;
+    struct slash_p2p_region *region;
+    int err;
+
+    BUILD_BUG_ON(SLASH_P2P_INGRESS_COUNT != SLASH_P2P_MAX_INGRESS);
+
+    if (PCI_FUNC(pdev->devfn) != SLASH_P2P_PF)
+        return -EINVAL;
+
+    p2p = kzalloc(sizeof(*p2p), GFP_KERNEL);
+    if (!p2p)
+        return -ENOMEM;
+
+    err = pci_enable_device_mem(pdev);
+    if (err)
+        goto err_free;
+
+    /* Primary ingress (BAR2 / NoC 0) is required for PF3 P2P binding. */
+    region = slash_p2p_claim_region(pdev, SLASH_P2P_BAR);
+    if (IS_ERR(region)) {
+        err = PTR_ERR(region);
+        dev_err(&pdev->dev, "P2P primary BAR%u unavailable: %d\n",
+                SLASH_P2P_BAR, err);
+        goto err_disable;
+    }
+    p2p->regions[0] = region;
+
+    /* Secondary ingress (BAR4 / NoC 1) is optional so single-window shells
+     * or hosts with tight PCIe bridge windows degrade gracefully to ingress 0. */
+    region = slash_p2p_claim_region(pdev, SLASH_P2P_BAR_SECONDARY);
+    if (IS_ERR(region)) {
+        dev_warn(&pdev->dev,
+                 "P2P secondary BAR%u/NoC 1 unavailable (%ld); running single-ingress on BAR%u/NoC 0\n",
+                 SLASH_P2P_BAR_SECONDARY, PTR_ERR(region), SLASH_P2P_BAR);
+        p2p->regions[1] = NULL;
+    } else {
+        p2p->regions[1] = region;
+    }
+
+    pci_set_drvdata(pdev, p2p);
+    /* PF3 is only a target; it does not require bus mastering. BAR resources
+     * do not prove HBM translation or steering: applications should preflight
+     * BAR/HBM aliasing before GPU registration. */
+    if (p2p->regions[1])
+        dev_info(&pdev->dev, "P2P BAR2/NoC 0 and BAR4/NoC 1 ready\n");
+    else
+        dev_info(&pdev->dev, "P2P BAR2/NoC 0 ready (single-ingress)\n");
+    return 0;
+
+err_disable:
+    pci_disable_device(pdev);
+err_free:
+    kfree(p2p);
+    return err;
+}
+
+static void slash_p2p_remove(struct pci_dev *pdev)
+{
+    struct slash_p2p_device *p2p = pci_get_drvdata(pdev);
+    unsigned int i;
+
+    if (!p2p)
+        return;
+
+    pci_set_drvdata(pdev, NULL);
+
+    /* First reject new mmaps on every claimed window, then release resources. */
+    for (i = 0; i < SLASH_P2P_INGRESS_COUNT; ++i) {
+        struct slash_p2p_region *region = p2p->regions[i];
+        int exports, mmaps;
+
+        if (!region)
+            continue;
+
+        mutex_lock(&region->lock);
+        region->dead = true;
+        exports = atomic_read(&region->active_exports);
+        mmaps = atomic_read(&region->active_mmaps);
+        mutex_unlock(&region->lock);
+
+        if (exports || mmaps)
+            dev_warn(&pdev->dev,
+                     "P2P ingress %u (BAR%u) removed with %d active export(s) and %d active mmap(s)\n",
+                     i, region->bar, exports, mmaps);
+    }
+
+    for (i = 0; i < SLASH_P2P_INGRESS_COUNT; ++i) {
+        struct slash_p2p_region *region = p2p->regions[i];
+
+        if (!region)
+            continue;
+
+        pci_release_region(pdev, region->bar);
+        slash_p2p_region_put(region);
+    }
+
+    pci_disable_device(pdev);
+    kfree(p2p);
+    /* Existing GPU mappings cannot be revoked here. Callers must finish GPU
+     * work and unregister mappings before reset, unbind or reprogramming. */
+}
+
+struct dma_buf *slash_pcie_export_p2p(struct pci_dev *pf2,
+                                      u64 hbm_addr, u64 length, u32 ingress)
+{
+    struct pci_dev *pf3;
+    struct slash_p2p_region *region;
+    struct dma_buf *buf = ERR_PTR(-ENODEV);
+    u64 offset;
+
+    if (ingress >= SLASH_P2P_INGRESS_COUNT ||
+        hbm_addr < SLASH_P2P_HBM_BASE || !length ||
+        !IS_ALIGNED(hbm_addr, PAGE_SIZE) || !IS_ALIGNED(length, PAGE_SIZE))
+        return ERR_PTR(-EINVAL);
+
+    offset = hbm_addr - SLASH_P2P_HBM_BASE;
+    /* Subtraction, rather than hbm_addr + length, avoids overflow. */
+    if (offset >= SLASH_P2P_HBM_SIZE || length > SLASH_P2P_HBM_SIZE - offset ||
+        length > SLASH_P2P_BANK_SIZE - (offset % SLASH_P2P_BANK_SIZE))
+        return ERR_PTR(-EINVAL);
+
+    pf3 = pci_get_domain_bus_and_slot(pci_domain_nr(pf2->bus), pf2->bus->number,
+                                      PCI_DEVFN(PCI_SLOT(pf2->devfn), SLASH_P2P_PF));
+    if (!pf3)
+        return buf;
+
+    /* Serialize lookup with PF3 probe/remove; no probe-order dependency. */
+    device_lock(&pf3->dev);
+    if (pf3->driver == &slash_pcie_driver &&
+        pf3->vendor == SLASH_PCIE_VENDOR_ID &&
+        pf3->device == SLASH_P2P_DEVICE_ID) {
+        struct slash_p2p_device *p2p = pci_get_drvdata(pf3);
+
+        region = p2p ? p2p->regions[ingress] : NULL;
+        if (region) {
+            mutex_lock(&region->lock);
+            if (!region->dead)
+                buf = slash_bar_dmabuf_create_range(region, offset, length);
+            mutex_unlock(&region->lock);
+        }
+    }
+    device_unlock(&pf3->dev);
+    pci_dev_put(pf3);
+    return buf;
+}
+
+void slash_pcie_get_p2p_info(struct pci_dev *pf2,
+                             struct slash_ioctl_p2p_info *info)
+{
+    struct pci_dev *pf3;
+
+    memset(info, 0, sizeof(*info));
+    info->size = sizeof(*info);
+    info->hbm_base = SLASH_P2P_HBM_BASE;
+    info->hbm_size = SLASH_P2P_HBM_SIZE;
+    info->bank_size = SLASH_P2P_BANK_SIZE;
+
+    pf3 = pci_get_domain_bus_and_slot(pci_domain_nr(pf2->bus), pf2->bus->number,
+                                      PCI_DEVFN(PCI_SLOT(pf2->devfn), SLASH_P2P_PF));
+    if (!pf3)
+        return;
+
+    device_lock(&pf3->dev);
+    if (pf3->driver == &slash_pcie_driver &&
+        pf3->vendor == SLASH_PCIE_VENDOR_ID &&
+        pf3->device == SLASH_P2P_DEVICE_ID) {
+        struct slash_p2p_device *p2p = pci_get_drvdata(pf3);
+        unsigned int i;
+
+        for (i = 0; p2p && i < SLASH_P2P_INGRESS_COUNT; ++i) {
+            struct slash_p2p_region *region = p2p->regions[i];
+
+            if (!region)
+                continue;
+
+            mutex_lock(&region->lock);
+            if (!region->dead) {
+                info->ingress_mask |= BIT(i);
+                info->bar_len[i] = region->len;
+                info->active_exports[i] =
+                    (u32)max(0, atomic_read(&region->active_exports));
+                info->active_mmaps[i] =
+                    (u32)max(0, atomic_read(&region->active_mmaps));
+            }
+            mutex_unlock(&region->lock);
+        }
+    }
+    device_unlock(&pf3->dev);
+    pci_dev_put(pf3);
+}
 
 /**
  * slash_pcie_probe() - Bind to a SLASH control function.
@@ -75,6 +331,9 @@ static int slash_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id
     int err;
 
     (void) id; /* Unused */
+
+    if (pdev->device == SLASH_P2P_DEVICE_ID)
+        return slash_p2p_probe(pdev);
 
     dev_info(&pdev->dev, "slash: probe start for %s\n", pci_name(pdev));
     dev_dbg(&pdev->dev, "slash: vendor=0x%04x device=0x%04x fn=%u\n", pdev->vendor, pdev->device, PCI_FUNC(pdev->devfn));
@@ -130,6 +389,11 @@ err_put_device:
  */
 static void slash_pcie_remove(struct pci_dev *pdev)
 {
+    if (pdev->device == SLASH_P2P_DEVICE_ID) {
+        slash_p2p_remove(pdev);
+        return;
+    }
+
     dev_info(&pdev->dev, "slash: remove start for %s\n", pci_name(pdev));
 
     slash_ctldev_destroy(pdev);
