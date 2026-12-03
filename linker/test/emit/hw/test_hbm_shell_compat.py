@@ -66,9 +66,8 @@ def test_hbm_reduction_reaches_every_source_once(widths):
     reached = leaves(ctx["hbm_root_in"][0]["src_pin"])
     assert sorted(reached) == sorted(f"{name}/mem" for name in instances)
     assert ctx["hbm_root_out"][0]["dst_port"] == "HBM_AXI_00"
-    if root["merged"]:
-        assert ctx["hbm_root_out"][0]["src_pin"].endswith("_out/M_AXI")
-    elif root["width"] > 256:
+    assert ctx["hbm_root_out"][0]["src_pin"].endswith("_bnd/m_axi")
+    if not root["merged"] and root["width"] > 256:
         assert root["dwidth_name"] is not None
 
 
@@ -88,11 +87,11 @@ def test_generate_hbm_with_anchor_and_upstream_reset_distribution(tmp_path, shel
                     if not line.lstrip().startswith("#"))
     assert "connect_bd_net [get_bd_pins slash_window_anchor/s_axi_aresetn] [get_bd_pins ilreduced_logic_0/Res]" in tcl
     assert "connect_bd_net [get_bd_pins slash_window_anchor/s_axi_aclk] [get_bd_pins user_clk]" in tcl
-    assert "[get_bd_pins kernel_0_0/ap_rst_n] [get_bd_pins rst_repl_kernels/Q]" in tcl
+    assert "[get_bd_pins rst_leaf_kernel_0_0_pre/D] [get_bd_pins rst_repl_kernels/Q]" in tcl
+    assert "[get_bd_pins kernel_0_0/ap_rst_n] [get_bd_pins rst_leaf_kernel_0_0/Q]" in tcl
     assert "-offset 0x020207FF0000 -range 0x00010000" in tcl
     assert "[get_bd_addr_segs slash_window_anchor/S_AXI/Reg]" in tcl
     assert "[get_bd_intf_pins slash_window_anchor/S_AXI]" in tcl
-    assert "-net user_clk_net" not in tcl
     assert "BUFG_FABRIC" not in tcl
     assert "rst_repl_misc" not in tcl
     assert "rst_repl_hbm_sc" not in tcl
