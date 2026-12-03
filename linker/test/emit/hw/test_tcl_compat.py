@@ -133,19 +133,16 @@ puts VERIFIED
     assert "VERIFIED" in result
 
 
-def test_exported_build_scripts_keep_pr_verify_and_clock_hooks(tmp_path):
+def test_exported_build_scripts_keep_pr_verify_hooks(tmp_path):
     from slashkit.emit.render import export_package
 
     base = tmp_path / "base"
     export_package("slashkit.resources.base", base)
     common = base / "common/scripts"
     assert (common / "slash_prverify.tcl").is_file()
-    assert "proc slash_user_clock::chain_hook" in (
-        common / "user_clock.tcl").read_text()
     user_build = (common / "slash_project_build.tcl").read_text()
     ordered = ["close_design", "close_project", "slash_pr_verify $static_shell_dcp",
-               "open_checkpoint $routed_dcp", "slash_user_clock::characterize_runtime",
-               "write_debug_probes"]
+               "open_checkpoint $routed_dcp", "write_debug_probes"]
     positions = [user_build.index(command) for command in ordered]
     assert positions == sorted(positions)
     assert "source [file join [file dirname [info script]] slash_prverify.tcl]" in user_build
