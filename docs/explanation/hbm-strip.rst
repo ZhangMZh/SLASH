@@ -174,7 +174,8 @@ itself.
 clock:
 
 #. set BLOCK and wait (up to 100 ms) until every port reports the boundary side drained; if the
-   user region does not return its responses, carry on: FORCE does not need it;
+   user region does not return its responses, carry on: FORCE does not need it. A strip that is
+   already forced skips this step, so it is never unforced on the way;
 #. set FORCE and wait until every port reports the HBM side drained and, with register set 1,
    until the user region's own NoC ports report drained (see `The user region's own NoC ports`_);
 #. set FIFO_RST;
@@ -183,8 +184,14 @@ clock:
 
 The strip is released only when the load succeeded and the NMUs drained. After a failed or
 partial load it stays forced, so whatever was loaded stays disconnected from the NMUs until the
-next successful load. On a shell without a strip (the service shell, older compute shells) the
-ID register does not match and ``vrtd`` skips the sequence.
+next successful load. ``vrtd`` keeps that per device: from the moment a design write is submitted
+until it completes successfully, the region is untrusted, and a clock change or a region reset
+quiesces the strip but does not release it. A clock change requested while a design write is in
+progress is refused (BUSY), as a region reset is. The flag is not persisted, but the strip's
+control register is: when ``vrtd`` opens a device (at start-up, or after a PCIe rescan) whose
+strip is forced, it treats the region as untrusted, so the strip stays forced until the next
+successful load. On a shell without a strip (the service shell, older compute shells) the ID
+register does not match and ``vrtd`` skips the sequence.
 
 ``vrtd`` is the only owner of this sequence. A partial loaded any other way (over JTAG, from the
 Vivado Hardware Manager) must be wrapped in it by whoever loads it: without it, a partial loaded
@@ -219,7 +226,8 @@ Region reset and stall detection
 
 RGN_RST holds the user region in reset (it drives the region's reset block,
 ``proc_sys_reset_0``). ``vrtd`` resets a region on request (``VRTD_REQ_REGION_OP``, RESET;
-``vrt::Device::resetRegion()``): quiesce as above, RGN_RST for 1 ms, release. Kernels start over;
+``vrt::Device::resetRegion()``): quiesce as above, RGN_RST for 1 ms, release (not after a
+design write that did not complete: the strip then stays forced). Kernels start over;
 the loaded design stays loaded. This recovers a region whose kernels hung with transactions in
 flight without loading it again.
 
@@ -282,7 +290,10 @@ Rules from the trial builds:
 * **The HBM-facing user logic must stay in SLR2.** The SLR1/SLR2 boundary has 18,870 SLLs. If the
   placer's first SLR partition puts the logic behind several ports in SLR1, placement fails. The
   shell constraints set ``USER_SLR_ASSIGNMENT SLR2`` on the default RM's HBM kernels and their
-  interconnect, and user designs need the same for the logic behind each HBM port.
+  interconnect, and the linker does the same for every user design: each kernel instance with a
+  port on ``HBM<n>`` and its ``hbm_sc_*`` interconnect (``floorplan.xdc``). The assignment is
+  soft; an instance pinned with ``slr=`` in ``[floorplan]`` keeps its pin (see
+  :doc:`/howto/floorplan-kernels`).
 * **The strip has to fit its band with margin.** A hard pblock that is too full is not an error:
   the placer silently spreads the excess outside it. An early strip with skid buffers on the NMU
   side needed 195k flip-flops in a band of 256k and ended up partly outside the band.
