@@ -180,20 +180,21 @@ struct slash_ioctl_device_info {
 #define SLASH_P2P_MAX_INGRESS 2
 
 /**
- * @brief Privileged PF3 HBM range export through the PF2 control node.
+ * @brief Privileged PF3 P2P range export through the PF2 control node.
  *
- * \@hbm_addr is an FPGA AXI address (within [0x4000000000, 0x4800000000)),
- * NOT a host physical address.  The caller must retain its HBM allocation
- * and prevent reset/reprogram for the full GPU registration lifetime; the
- * returned dma-buf fd does not own the daemon allocation.
+ * \@hbm_addr is an FPGA AXI address (within [0x4000000000, 0x4800000000) for
+ * 32 GiB HBM windows, or [0x20300000000, 0x20308000000) for the 128 MiB
+ * PL_FAST PF3 BAR4 window), NOT a host physical address.  The
+ * caller must retain its allocation and prevent reset/reprogram for the full
+ * GPU registration lifetime; the returned dma-buf fd does not own the daemon
+ * allocation.
  *
  * \@ingress selects the CPM5 NoC ingress window:
- *   - 0 = PF3 BAR2 / CPM_PCIE_NOC_0
- *   - 1 = PF3 BAR4 / CPM_PCIE_NOC_1
- * Both windows alias the same 32 GiB HBM and are independent of QDMA MM
- * channels.  \@reserved must be zero.  Only O_CLOEXEC is accepted in
- * \@flags.  Requests must be page-aligned, non-empty, and contained within
- * a single 1 GiB HBM bank.  mmap offsets are relative to the exported range;
+ *   - 0 = PF3 BAR2 / CPM_PCIE_NOC_0 (32 GiB HBM)
+ *   - 1 = PF3 BAR4 / CPM_PCIE_NOC_1 (128 MiB PL_FAST or legacy 32 GiB HBM)
+ * \@reserved must be zero.  Only O_CLOEXEC is accepted in \@flags.  Requests
+ * must be page-aligned and non-empty (and contained within a single 1 GiB HBM
+ * bank for HBM windows).  mmap offsets are relative to the exported range;
  * the ioctl returns the dma-buf fd.
  */
 struct slash_ioctl_p2p_range {
@@ -230,6 +231,131 @@ struct slash_ioctl_p2p_info {
     SLASH_OFFSETOFEND(struct slash_ioctl_p2p_info, size)
 #define SLASH_CTLDEV_IOCTL_GET_P2P_INFO \
     _IOWR('v', 0x34, struct slash_ioctl_p2p_info)
+
+/* ─────────────────────────────────────────────────────────────────────
+ * Ultra-Low-Latency Bidirectional P2P Mailbox & Slave Bridge
+ * ───────────────────────────────────────────────────────────────────── */
+
+/** FPGA AXI base address of the 128 MiB PL_FAST window on PF3 BAR4. */
+#define SLASH_P2P_PL_FAST_AXI_BASE    0x20300000000ULL
+/** Total byte size of the PF3 BAR4 PL_FAST window (128 MiB). */
+#define SLASH_P2P_PL_FAST_WINDOW_SIZE 0x08000000ULL
+/** Size of the p2p_mbox True Dual-Port URAM buffer (256 KiB). */
+#define SLASH_P2P_MBOX_URAM_BYTES     0x00040000ULL
+/** Byte offset of the 64B Doorbell write window within p2p_mbox. */
+#define SLASH_P2P_MBOX_DB_OFFSET      0x00040000ULL
+/** Byte offset of the 64B Read-Only Diagnostics window within p2p_mbox. */
+#define SLASH_P2P_MBOX_STAT_OFFSET    0x00040040ULL
+/** Page-aligned mmap span covering 256 KiB URAM + 4 KiB Doorbell/Diag page. */
+#define SLASH_P2P_MBOX_MAP_BYTES      0x00041000ULL
+/** Magic version value ("SLASH_M1") at SLASH_P2P_MBOX_STAT_OFFSET + 0x00. */
+#define SLASH_P2P_MBOX_MAGIC_V1       0x534C4153485F4D31ULL
+
+/* Doorbell flag bits (slash_p2p_doorbell::flags) */
+#define SLASH_P2P_DB_FLAG_EMIT_HEADER        (1ULL << 0)
+#define SLASH_P2P_DB_FLAG_WRITE_CONSUMED_SEQ (1ULL << 1)
+#define SLASH_P2P_DB_FLAG_LOOPBACK_BYPASS    (1ULL << 2)
+#define SLASH_P2P_DB_FLAG_CLEAR_ERR          (1ULL << 3)
+
+/* Error status codes written by p2p_mbox to err_flag_offset */
+#define SLASH_P2P_ERR_BAD_PARAM 0xDEADBEEF00000001ULL
+#define SLASH_P2P_ERR_OVERFLOW  0xDEADBEEF00000002ULL
+
+/* Standard 4 MiB Host DMA Ring tail flag offsets */
+#define SLASH_P2P_RING_DEFAULT_BYTES     0x00400000ULL
+#define SLASH_P2P_RING_DATA_CAPACITY     0x003FF000ULL
+#define SLASH_P2P_RING_CONSUMED_SEQ_OFF  0x003FF000ULL
+#define SLASH_P2P_RING_COMPLETED_SEQ_OFF 0x003FF040ULL
+#define SLASH_P2P_RING_ERR_STATUS_OFF    0x003FF080ULL
+
+/**
+ * @brief 64-byte hardware Doorbell descriptor written to p2p_mbox + 0x40000.
+ *
+ * Writing the MSB of @seq_id (+0x3F, >0) atomically enqueues the command into
+ * the 16-deep hardware command FIFO.
+ */
+struct slash_p2p_doorbell {
+    __u32 slot_byte_offset; /**< [0x00] 64B-aligned offset inside 256 KiB URAM. */
+    __u32 tx_bytes;         /**< [0x04] 64B-multiple bytes to stream out axis_out. */
+    __u32 rx_bytes;         /**< [0x08] 64B-multiple bytes to write back from axis_in. */
+    __u32 item_count;       /**< [0x0C] User-defined item/frame count for this batch. */
+    __u64 dst_byte_offset;  /**< [0x10] 64B-aligned Slave Bridge destination offset. */
+    __u64 flag_byte_offset; /**< [0x18] 8B-aligned Slave Bridge completed_seq offset. */
+    __u64 flags;            /**< [0x20] SLASH_P2P_DB_FLAG_* bitmask. */
+    __u64 consumed_offset;  /**< [0x28] 8B-aligned consumed_seq offset (when bit1=1). */
+    __u64 err_flag_offset;  /**< [0x30] 8B-aligned error flag offset. */
+    __u64 seq_id;           /**< [0x38] Monotonic sequence ID (>0); write triggers enqueue. */
+} __attribute__((aligned(64)));
+
+/**
+ * @brief 64-byte read-only telemetry snapshot at p2p_mbox + 0x40040.
+ */
+struct slash_p2p_mbox_status {
+    __u64 magic_version;      /**< [0x00] 0x534C4153485F4D31 ("SLASH_M1"). */
+    __u64 last_enqueued_seq;  /**< [0x08] Last accepted Doorbell seq_id. */
+    __u64 last_consumed_seq;  /**< [0x10] Last seq_id drained from URAM Port B. */
+    __u64 last_completed_seq; /**< [0x18] Last seq_id whose data + flag BRESPs completed. */
+    __u32 err_param_cnt;      /**< [0x20] Rejected out-of-bounds/unaligned Doorbell count. */
+    __u32 err_overflow_cnt;   /**< [0x24] Rejected cmd_fifo overflow count. */
+    __u16 last_bresp_err_cnt; /**< [0x28] Non-OKAY M_AXI_HOST BRESP count. */
+    __u16 pending_bresp_cnt;  /**< [0x2A] In-flight M_AXI_HOST writes awaiting BRESP. */
+    __u8  mm2s_cmd_cnt;       /**< [0x2C] Queued MM2S commands (0..16). */
+    __u8  s2mm_cmd_cnt;       /**< [0x2D] Queued S2MM commands (0..16). */
+    __u16 engine_busy_flags;  /**< [0x2E] bit0 = mm2s_busy, bit1 = s2mm_busy. */
+    __u64 last_e2e_cycles;    /**< [0x30] Cycles from Doorbell enqueue to flag BRESP. */
+    __u64 free_run_cycles;    /**< [0x38] Free-running PL clock cycle counter. */
+} __attribute__((aligned(64)));
+
+/**
+ * @brief Allocate a physically contiguous, DMA-mapped Host Ring buffer on PF2.
+ *
+ * Returns a mappable file descriptor whose VMA is backed by ordinary split
+ * kernel pages via vm_map_pages_zero() (no VM_IO / VM_PFNMAP), allowing direct
+ * GPU registration via hipHostRegister() or cudaHostRegister(..., Mapped).
+ */
+struct slash_ioctl_host_ring {
+    __u32 size;     /**< Struct size for ABI versioning. */
+    __u32 flags;    /**< [in] File descriptor flags (only O_CLOEXEC accepted). */
+    __u64 length;   /**< [in/out] Requested/allocated byte length (0 -> 4 MiB default). */
+    __u64 dma_addr; /**< [out] Contiguous PCIe/IOMMU DMA address mapped on PF2. */
+};
+#define SLASH_IOCTL_HOST_RING_MIN_SIZE \
+    SLASH_OFFSETOFEND(struct slash_ioctl_host_ring, length)
+#define SLASH_IOCTL_HOST_RING_RESPONSE_SIZE \
+    SLASH_OFFSETOFEND(struct slash_ioctl_host_ring, dma_addr)
+#define SLASH_CTLDEV_IOCTL_ALLOC_HOST_RING \
+    _IOWR('v', 0x35, struct slash_ioctl_host_ring)
+
+/** Target types for SLASH_CTLDEV_IOCTL_BIND_SLAVE_BRIDGE. */
+#define SLASH_SLAVE_BRIDGE_TARGET_HOST_RING 0U
+#define SLASH_SLAVE_BRIDGE_TARGET_EXTERNAL  1U
+
+/**
+ * @brief Program a CPM5 Slave Bridge BDF Table entry via privileged PF2 BAR4 CSRs.
+ *
+ * Requires CAP_SYS_RAWIO.
+ *   - When @target_type == SLASH_SLAVE_BRIDGE_TARGET_HOST_RING:
+ *     @target_fd must be a ring fd from SLASH_CTLDEV_IOCTL_ALLOC_HOST_RING;
+ *     the kernel extracts its DMA address and length, retains a reference to
+ *     keep the IOMMU mapping alive while bound, programs BDF Table @entry_index,
+ *     and writes the resolved @bus_addr and @window_bytes back to userspace.
+ *   - When @target_type == SLASH_SLAVE_BRIDGE_TARGET_EXTERNAL:
+ *     Programs @bus_addr and @window_bytes directly (or unbinds @entry_index
+ *     when @window_bytes == 0); @target_fd is reserved (-1 when unused, or an
+ *     imported peer dma-buf fd in future extensions).
+ */
+struct slash_ioctl_bind_slave_bridge {
+    __u32 size;         /**< Struct size for ABI versioning. */
+    __u32 target_type;  /**< [in] SLASH_SLAVE_BRIDGE_TARGET_* selector. */
+    __s32 target_fd;    /**< [in] Host ring fd or external dma-buf fd (-1 if none). */
+    __u32 entry_index;  /**< [in] BDF Table entry index (0..7; 0 -> 0x80_0000_0000). */
+    __u64 bus_addr;     /**< [in/out] Target PCIe bus/DMA address (4 KiB aligned). */
+    __u64 window_bytes; /**< [in/out] Window size in bytes (4 KiB multiple, 0 to unbind). */
+};
+#define SLASH_IOCTL_BIND_SLAVE_BRIDGE_MIN_SIZE \
+    SLASH_OFFSETOFEND(struct slash_ioctl_bind_slave_bridge, window_bytes)
+#define SLASH_CTLDEV_IOCTL_BIND_SLAVE_BRIDGE \
+    _IOWR('v', 0x36, struct slash_ioctl_bind_slave_bridge)
 
 
 /* ─────────────────────────────────────────────────────────────────────

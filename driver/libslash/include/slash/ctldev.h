@@ -206,6 +206,129 @@ struct slash_bar_file *slash_p2p_file_open(struct slash_ctldev *ctldev,
                                            uint32_t ingress, int flags);
 
 /**
+ * @brief Memory-mapped contiguous Host DMA Ring handle on PF2.
+ */
+struct slash_host_ring_file {
+    void *map;         /**< Userspace mmap pointer (ordinary pages, GPU-registrable). */
+    size_t len;        /**< Allocated byte length (e.g., 4 MiB). */
+    uint64_t dma_addr; /**< Contiguous PCIe/IOMMU DMA address mapped on PF2. */
+    int fd;            /**< Backing anon_inode file descriptor. */
+};
+
+/**
+ * @brief Open and WC-mmap the 260 KiB p2p_mbox window (256 KiB URAM + 4 KiB Doorbell/Diag)
+ *        on PF3 BAR4 (ingress 1, AXI base 0x203_0000_0000).
+ *
+ * Close and unmap with slash_bar_file_close().
+ */
+struct slash_bar_file *slash_p2p_open_mbox(struct slash_ctldev *ctldev, int flags);
+
+/**
+ * @brief Allocate and mmap a physically contiguous Host DMA Ring buffer on PF2.
+ *
+ * @param ctldev Open PF2 control device handle.
+ * @param length Requested power-of-two byte length (0 selects 4 MiB default).
+ * @param flags  Only O_CLOEXEC is accepted.
+ *
+ * @return Newly allocated handle on success, NULL on failure with errno set.
+ */
+struct slash_host_ring_file *slash_p2p_alloc_host_ring(struct slash_ctldev *ctldev,
+                                                       uint64_t length, int flags);
+
+/** @brief Unmap, close, and free a Host DMA Ring handle. */
+int slash_p2p_free_host_ring(struct slash_host_ring_file *ring);
+
+/**
+ * @brief Program a CPM5 Slave Bridge BDF Table entry via privileged PF2 BAR4 CSRs.
+ */
+int slash_p2p_bind_slave_bridge(struct slash_ctldev *ctldev,
+                                uint32_t target_type, int target_fd,
+                                uint32_t entry_index,
+                                uint64_t *bus_addr_inout,
+                                uint64_t *window_bytes_inout);
+
+/** @brief Convenience helper binding a Host DMA Ring to Slave Bridge BDF @entry_index. */
+static __inline__ int slash_p2p_bind_host_ring(struct slash_ctldev *ctldev,
+                                               const struct slash_host_ring_file *ring,
+                                               uint32_t entry_index)
+{
+    uint64_t bus_addr = 0;
+    uint64_t win_bytes = 0;
+
+    if (ring == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    return slash_p2p_bind_slave_bridge(ctldev, SLASH_SLAVE_BRIDGE_TARGET_HOST_RING,
+                                       ring->fd, entry_index, &bus_addr, &win_bytes);
+}
+
+/** Optional callback invoked after each 64B Doorbell write (used in offline/sim tests). */
+typedef void (*slash_p2p_doorbell_hook_fn)(void *user_ctx,
+                                           void *mbox_base,
+                                           void *ring_base,
+                                           const struct slash_p2p_doorbell *db);
+
+/** Optional callback to format/write a sub-chunk into its assigned URAM slot. */
+typedef void (*slash_p2p_chunk_prep_fn)(void *prep_ctx,
+                                        uint8_t *uram_slot_dst,
+                                        const uint8_t *chunk_src,
+                                        uint32_t chunk_items,
+                                        uint32_t tx_bytes_per_item,
+                                        uint32_t rx_bytes_per_item,
+                                        uint64_t seq_id);
+
+/**
+ * @brief Stateful P2P mailbox channel with dynamic URAM slotting, zero-PCIe-read
+ *        credit flow control, and automatic oversized-batch item chunking.
+ */
+struct slash_p2p_channel {
+    uint8_t *mbox_base;         /**< Mapped p2p_mbox base (260 KiB). */
+    uint8_t *ring_base;         /**< Mapped Host DMA Ring base (e.g., 4 MiB). */
+    size_t ring_bytes;          /**< Total Host DMA Ring size in bytes. */
+    uint32_t num_slots;         /**< URAM ring slot count (1, 2, or 4; default 4). */
+    uint32_t slot_bytes;        /**< Bytes per URAM slot (256 KiB / num_slots). */
+    uint64_t next_seq;          /**< Next monotonic sequence ID (starts at 1). */
+    uint64_t consumed_seq_off;  /**< Byte offset in ring for 8B consumed_seq. */
+    uint64_t completed_seq_off; /**< Byte offset in ring for 8B completed_seq. */
+    uint64_t err_status_off;    /**< Byte offset in ring for 8B err_status. */
+    slash_p2p_doorbell_hook_fn doorbell_hook; /**< Optional test/sim hook (NULL in HW). */
+    void *hook_ctx;             /**< Opaque context passed to @doorbell_hook. */
+};
+
+/**
+ * @brief Initialize a P2P mailbox channel over mapped @mbox_base and @ring_base.
+ *
+ * @param num_slots 4 (4 x 64 KiB default), 2 (2 x 128 KiB), or 1 (1 x 256 KiB); 0 -> 4.
+ */
+int slash_p2p_channel_init(struct slash_p2p_channel *ch,
+                           void *mbox_base, void *ring_base,
+                           size_t ring_bytes, uint32_t num_slots);
+
+/**
+ * @brief Submit a batch of @total_items, automatically pipelining across URAM slots
+ *        and splitting oversized batches (> slot_bytes) into item-aligned sub-chunks.
+ */
+int slash_p2p_submit_chunks(struct slash_p2p_channel *ch,
+                            const void *tx_buf,
+                            uint32_t total_items,
+                            uint32_t tx_bytes_per_item,
+                            uint32_t rx_bytes_per_item,
+                            uint64_t dst_base_offset,
+                            uint64_t db_flags,
+                            slash_p2p_chunk_prep_fn prep_fn,
+                            void *prep_ctx,
+                            uint64_t *out_final_seq);
+
+/**
+ * @brief Poll Host DMA Ring L3-cached completed_seq until >= @target_seq (0 PCIe reads).
+ *
+ * @param timeout_ns Maximum wait time in nanoseconds (0 = spin indefinitely).
+ */
+int slash_p2p_wait_seq(struct slash_p2p_channel *ch,
+                       uint64_t target_seq, uint64_t timeout_ns);
+
+/**
  * @brief Issue a DMA_BUF_IOCTL_SYNC on the BAR fd.
  *
  * @param bar_file Open BAR file handle.

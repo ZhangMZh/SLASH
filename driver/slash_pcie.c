@@ -32,6 +32,7 @@
 
 #include <linux/bitops.h>
 #include <linux/build_bug.h>
+#include <linux/dma-mapping.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/printk.h>
@@ -89,12 +90,20 @@ static struct slash_p2p_region *slash_p2p_claim_region(struct pci_dev *pdev,
 {
     struct slash_p2p_region *region;
     unsigned long flags = pci_resource_flags(pdev, bar);
+    resource_size_t len = pci_resource_len(pdev, bar);
+    enum slash_p2p_aperture aperture;
     int err;
 
-    if (!(flags & IORESOURCE_MEM) ||
-        !pci_resource_start(pdev, bar) ||
-        pci_resource_len(pdev, bar) < SLASH_P2P_HBM_SIZE)
+    if (!(flags & IORESOURCE_MEM) || !pci_resource_start(pdev, bar))
         return ERR_PTR(-ENODEV);
+
+    if (len >= SLASH_P2P_HBM_SIZE) {
+        aperture = SLASH_P2P_APERTURE_HBM;
+    } else if (bar == SLASH_P2P_BAR_SECONDARY && len == SLASH_P2P_PL_FAST_SIZE) {
+        aperture = SLASH_P2P_APERTURE_PL_FAST;
+    } else {
+        return ERR_PTR(-ENODEV);
+    }
 
     region = kzalloc(sizeof(*region), GFP_KERNEL);
     if (!region)
@@ -110,8 +119,9 @@ static struct slash_p2p_region *slash_p2p_claim_region(struct pci_dev *pdev,
     mutex_init(&region->lock);
     region->pdev = pci_dev_get(pdev);
     region->bar = bar;
+    region->aperture = aperture;
     region->start = pci_resource_start(pdev, bar);
-    region->len = pci_resource_len(pdev, bar);
+    region->len = len;
     region->prefetchable = !!(flags & IORESOURCE_PREFETCH);
     atomic_set(&region->active_exports, 0);
     atomic_set(&region->active_mmaps, 0);
@@ -164,7 +174,10 @@ static int slash_p2p_probe(struct pci_dev *pdev)
      * do not prove HBM translation or steering: applications should preflight
      * BAR/HBM aliasing before GPU registration. */
     if (p2p->regions[1])
-        dev_info(&pdev->dev, "P2P BAR2/NoC 0 and BAR4/NoC 1 ready\n");
+        dev_info(&pdev->dev,
+                 "P2P BAR2/NoC 0 (32 GiB HBM) and BAR4/NoC 1 (%s) ready\n",
+                 p2p->regions[1]->aperture == SLASH_P2P_APERTURE_PL_FAST
+                     ? "128 MiB PL_FAST" : "32 GiB HBM");
     else
         dev_info(&pdev->dev, "P2P BAR2/NoC 0 ready (single-ingress)\n");
     return 0;
@@ -228,17 +241,9 @@ struct dma_buf *slash_pcie_export_p2p(struct pci_dev *pf2,
     struct pci_dev *pf3;
     struct slash_p2p_region *region;
     struct dma_buf *buf = ERR_PTR(-ENODEV);
-    u64 offset;
 
-    if (ingress >= SLASH_P2P_INGRESS_COUNT ||
-        hbm_addr < SLASH_P2P_HBM_BASE || !length ||
+    if (ingress >= SLASH_P2P_INGRESS_COUNT || !length ||
         !IS_ALIGNED(hbm_addr, PAGE_SIZE) || !IS_ALIGNED(length, PAGE_SIZE))
-        return ERR_PTR(-EINVAL);
-
-    offset = hbm_addr - SLASH_P2P_HBM_BASE;
-    /* Subtraction, rather than hbm_addr + length, avoids overflow. */
-    if (offset >= SLASH_P2P_HBM_SIZE || length > SLASH_P2P_HBM_SIZE - offset ||
-        length > SLASH_P2P_BANK_SIZE - (offset % SLASH_P2P_BANK_SIZE))
         return ERR_PTR(-EINVAL);
 
     pf3 = pci_get_domain_bus_and_slot(pci_domain_nr(pf2->bus), pf2->bus->number,
@@ -256,8 +261,33 @@ struct dma_buf *slash_pcie_export_p2p(struct pci_dev *pf2,
         region = p2p ? p2p->regions[ingress] : NULL;
         if (region) {
             mutex_lock(&region->lock);
-            if (!region->dead)
-                buf = slash_bar_dmabuf_create_range(region, offset, length);
+            if (!region->dead) {
+                u64 offset = 0;
+                bool valid = false;
+
+                if (region->aperture == SLASH_P2P_APERTURE_HBM) {
+                    if (hbm_addr >= SLASH_P2P_HBM_BASE) {
+                        offset = hbm_addr - SLASH_P2P_HBM_BASE;
+                        if (offset < SLASH_P2P_HBM_SIZE &&
+                            length <= SLASH_P2P_HBM_SIZE - offset &&
+                            length <= SLASH_P2P_BANK_SIZE -
+                                          (offset % SLASH_P2P_BANK_SIZE))
+                            valid = true;
+                    }
+                } else if (region->aperture == SLASH_P2P_APERTURE_PL_FAST) {
+                    if (hbm_addr >= SLASH_P2P_PL_FAST_BASE) {
+                        offset = hbm_addr - SLASH_P2P_PL_FAST_BASE;
+                        if (offset < SLASH_P2P_PL_FAST_SIZE &&
+                            length <= SLASH_P2P_PL_FAST_SIZE - offset)
+                            valid = true;
+                    }
+                }
+
+                if (!valid)
+                    buf = ERR_PTR(-EINVAL);
+                else
+                    buf = slash_bar_dmabuf_create_range(region, offset, length);
+            }
             mutex_unlock(&region->lock);
         }
     }
@@ -357,9 +387,14 @@ static int slash_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id
         goto err_put_device;
     }
 
-    /* Bus mastering is required for the device to perform DMA. */
+    /* Bus mastering & 64-bit DMA mask are required for Slave Bridge writes on PF2. */
     pci_set_master(pdev);
-    dev_dbg(&pdev->dev, "slash: bus mastering enabled\n");
+    err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+    if (err) {
+        dev_err(&pdev->dev, "slash: dma_set_mask_and_coherent(64) failed: %d\n", err);
+        goto err_disable_device;
+    }
+    dev_dbg(&pdev->dev, "slash: bus mastering and 64-bit DMA enabled\n");
 
     err = slash_ctldev_create(pdev);
     if (err) {

@@ -70,6 +70,50 @@
 #define SLASH_P2P_HBM_SIZE 0x800000000ULL
 /** Single HBM pseudo-channel bank size (1 GiB). */
 #define SLASH_P2P_BANK_SIZE 0x40000000ULL
+/** Device AXI base address of the 128 MiB PL_FAST aperture on PF3 BAR4. */
+#define SLASH_P2P_PL_FAST_BASE 0x20300000000ULL
+/** Total PL_FAST aperture size exposed on PF3 BAR4 (128 MiB). */
+#define SLASH_P2P_PL_FAST_SIZE 0x08000000ULL
+
+/* --- PF2 BAR4 privilege isolation & CPM5 Slave Bridge BDF Table --- */
+
+/** Maximum PF2 BAR4 length exported to userspace dma-bufs (1 MiB: clk_wizard + build_id). */
+#define SLASH_PF2_BAR4_USER_MAX_LEN 0x00100000ULL
+/** Minimum physical PF2 BAR4 length when CPM5_DMA0_CSR is remapped at +0x0100_0000 (32 MiB). */
+#define SLASH_PF2_BAR4_CPM5_CSR_MIN_LEN 0x02000000ULL
+/**
+ * Offset of CPM5_DMA0_ATTR (0xFCE1_0000) within PF2 BAR4 (0x0100_0000 + 0x00E1_0000),
+ * and registers controlling AXI-to-PCIe Slave Bridge Region 2 (0x80_0000_0000, 4 GiB, 8 windows).
+ */
+#define SLASH_CPM5_DMA0_ATTR_BAR4_OFF           0x01E10000ULL
+#define SLASH_CPM5_DMA0_ATTR_MAP_LEN            0x00002000ULL
+#define SLASH_CPM5_DMA0_ATTR_WPROTP_OFF         0x0004U
+#define SLASH_CPM5_AXIBAR2PCIE_NEW0_LO_OFF      0x1734U
+#define SLASH_CPM5_AXIBAR2PCIE_NEW0_HI_OFF      0x1738U
+#define SLASH_CPM5_AXIBAR2PCIE_NEW0_FIELDS_OFF  0x173CU
+#define SLASH_CPM5_AXIBAR2PCIE_NEW2_FIELDS_OFF  0x1754U
+#define SLASH_CPM5_AXIBAR2PCIE_NEW0_BASE_LO     0x00000000U
+#define SLASH_CPM5_AXIBAR2PCIE_NEW0_BASE_HI     0x00000080U
+/**
+ * bar_size=13 (32 MiB = 4 KiB << 13), num_win=3 (8 windows x 4 MiB),
+ * start_entry=0, bar_en=1.  Each window must be 4 MiB (matching the 4 MiB
+ * Host DMA Ring natural IOVA alignment) because CPM5 Slave Bridge substitutes
+ * the lower log2(region_size / num_windows) bits of bus_addr rather than adding.
+ */
+#define SLASH_CPM5_AXIBAR2PCIE_NEW0_FIELDS_32M_8W 0x000001A7U
+/**
+ * Offset of CPM5 Slave Bridge BDF Table Entry 0 within PF2 BAR4 (0x0100_0000 + 0x00E2_2420).
+ * Note: CPM5_DMA0_CSR is fixed at 0xFCE2_0000 (bdf_lookup_entry_addr_lo0 at +0x2420);
+ * 0xFCE2_8000 (attr_dma_eqdma_dec = 0x023FCE28) is EQDMA_CSR, NOT Bridge CSR.
+ */
+#define SLASH_CPM5_BDF_TABLE_BAR4_OFF 0x01E22420ULL
+/** Byte stride per CPM5 Slave Bridge BDF Table entry. */
+#define SLASH_CPM5_BDF_TABLE_STRIDE 0x20ULL
+/** Number of supported CPM5 Slave Bridge BDF Table entries. */
+#define SLASH_CPM5_BDF_MAX_ENTRIES 8U
+/** Default and maximum contiguous Host DMA Ring allocation size (4 MiB, order 10). */
+#define SLASH_HOST_RING_DEFAULT_BYTES (4ULL << 20)
+#define SLASH_HOST_RING_MAX_BYTES     (4ULL << 20)
 
 /* --- PCI identity for the QDMA function (PF1) --- */
 

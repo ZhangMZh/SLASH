@@ -34,19 +34,144 @@
 
 #include "slash_ctldev.h"
 
+#include <linux/anon_inodes.h>
 #include <linux/capability.h>
+#include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/file.h>
+#include <linux/gfp.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/log2.h>
 #include <linux/minmax.h>
+#include <linux/mm.h>
 #include <linux/printk.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/stddef.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
 #include "slash.h"
 #include "slash_chrdev.h"
+#include "slash_compat.h"
 #include "slash_dmabuf.h"
 #include "slash_pcie.h"
+
+/**
+ * struct slash_host_ring - Contiguous DMA-mapped Host Ring buffer on PF2.
+ * @ref:      Lifetime reference held by open fd, active VMAs, and bound BDF entries.
+ * @pdev:     Owning PF2 PCI device (held via pci_dev_get()).
+ * @pages:    Array of split order-0 struct page* for vm_map_pages_zero().
+ * @nr_pages: Number of 4 KiB pages in @pages.
+ * @size:     Total byte size of the contiguous buffer.
+ * @dma_addr: Contiguous IOMMU/PCIe DMA address mapped on @pdev.
+ */
+struct slash_host_ring {
+    struct kref ref;
+    struct pci_dev *pdev;
+    struct page **pages;
+    unsigned long nr_pages;
+    size_t size;
+    dma_addr_t dma_addr;
+};
+
+static void slash_host_ring_release_kref(struct kref *ref)
+{
+    struct slash_host_ring *ring =
+        container_of(ref, struct slash_host_ring, ref);
+    unsigned long i;
+
+    dma_unmap_page(&ring->pdev->dev, ring->dma_addr, ring->size,
+                   DMA_BIDIRECTIONAL);
+    for (i = 0; i < ring->nr_pages; ++i) {
+        if (ring->pages[i])
+            __free_page(ring->pages[i]);
+    }
+    kvfree(ring->pages);
+    pci_dev_put(ring->pdev);
+    kfree(ring);
+}
+
+static void slash_host_ring_get(struct slash_host_ring *ring)
+{
+    kref_get(&ring->ref);
+}
+
+static void slash_host_ring_put(struct slash_host_ring *ring)
+{
+    if (ring)
+        kref_put(&ring->ref, slash_host_ring_release_kref);
+}
+
+static void slash_host_ring_vm_open(struct vm_area_struct *vma)
+{
+    struct slash_host_ring *ring = vma->vm_private_data;
+
+    if (ring)
+        slash_host_ring_get(ring);
+}
+
+static void slash_host_ring_vm_close(struct vm_area_struct *vma)
+{
+    struct slash_host_ring *ring = vma->vm_private_data;
+
+    if (ring)
+        slash_host_ring_put(ring);
+}
+
+static const struct vm_operations_struct slash_host_ring_vm_ops = {
+    .open  = slash_host_ring_vm_open,
+    .close = slash_host_ring_vm_close,
+};
+
+static int slash_host_ring_mmap(struct file *file, struct vm_area_struct *vma)
+{
+    struct slash_host_ring *ring = file->private_data;
+    unsigned long span = vma->vm_end - vma->vm_start;
+    int rv;
+
+    if (!ring)
+        return -ENODEV;
+    if (!(vma->vm_flags & VM_SHARED))
+        return -EINVAL;
+    if (vma->vm_pgoff != 0 || span != ring->size)
+        return -EINVAL;
+
+    /*
+     * Ordinary split kernel pages mapped via vm_map_pages_zero() (internally
+     * vm_insert_pages): no VM_IO or VM_PFNMAP, so GPU pin_user_pages() paths
+     * in hipHostRegister() and cudaHostRegister(..., Mapped) succeed cleanly.
+     */
+    slash_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+
+    rv = vm_map_pages_zero(vma, ring->pages, ring->nr_pages);
+    if (rv)
+        return rv;
+
+    vma->vm_ops = &slash_host_ring_vm_ops;
+    vma->vm_private_data = ring;
+    slash_host_ring_get(ring);
+    return 0;
+}
+
+static int slash_host_ring_fop_release(struct inode *inode, struct file *file)
+{
+    struct slash_host_ring *ring = file->private_data;
+
+    (void)inode;
+    if (ring) {
+        slash_host_ring_put(ring);
+        file->private_data = NULL;
+    }
+    return 0;
+}
+
+static const struct file_operations slash_host_ring_fops = {
+    .owner   = THIS_MODULE,
+    .mmap    = slash_host_ring_mmap,
+    .release = slash_host_ring_fop_release,
+};
 
 static int slash_ctldev_set_bar_info(struct pci_dev *pdev, struct slash_ctldev *ctldev);
 static int slash_ctldev_create_bar_dmabufs(struct slash_ctldev *ctldev);
@@ -168,17 +293,22 @@ static int slash_ctldev_set_bar_info(struct pci_dev *pdev, struct slash_ctldev *
             continue; /* Unused BAR */
         }
 
-        ctldev->bars[i].active = 1;
-        ctldev->bars[i].start  = pci_resource_start(pdev, i);
-        ctldev->bars[i].end    = pci_resource_end(pdev, i);
-        ctldev->bars[i].len    = pci_resource_len(pdev, i);
-        flags                  = pci_resource_flags(pdev, i);
-        ctldev->bars[i].mmio   = ((flags & IORESOURCE_MEM) != 0);
+        ctldev->bars[i].active  = 1;
+        ctldev->bars[i].start   = pci_resource_start(pdev, i);
+        ctldev->bars[i].raw_len = pci_resource_len(pdev, i);
+        ctldev->bars[i].len     = ctldev->bars[i].raw_len;
+        if (PCI_FUNC(pdev->devfn) == SLASH_PCIE_PF && i == 4 &&
+            ctldev->bars[i].len > SLASH_PF2_BAR4_USER_MAX_LEN)
+            ctldev->bars[i].len = SLASH_PF2_BAR4_USER_MAX_LEN;
+        ctldev->bars[i].end     = ctldev->bars[i].start + ctldev->bars[i].len - 1;
+        flags                   = pci_resource_flags(pdev, i);
+        ctldev->bars[i].mmio    = ((flags & IORESOURCE_MEM) != 0);
 
 
         dev_info(&pdev->dev,
-                "Found BAR%d: 0x%pa - 0x%pa (size: %pa) %s\n",
-                i, &ctldev->bars[i].start, &ctldev->bars[i].end, &ctldev->bars[i].len,
+                "Found BAR%d: 0x%pa - 0x%pa (raw: %pa, user: %pa) %s\n",
+                i, &ctldev->bars[i].start, &ctldev->bars[i].end,
+                &ctldev->bars[i].raw_len, &ctldev->bars[i].len,
                 (flags & IORESOURCE_MEM) ? "MMIO" :
                 (flags & IORESOURCE_IO) ? "IO" : "UNKNOWN");
     }
@@ -263,9 +393,86 @@ static int slash_ctldev_create_chrdev(struct slash_ctldev *ctldev)
     return PTR_ERR(ctldev->device);
 }
 
+static void slash_ctldev_write_bdf_entry(void __iomem *entry_base,
+                                         u64 bus_addr, u32 prot_and_size)
+{
+    /*
+     * Per AMD PG347 (CPM DMA and Bridge Mode for PCIe), all six consecutive
+     * 32-bit BDF Table entry registers (+0x00..+0x14) must be written
+     * completely and in strict sequential ascending order; partial or
+     * out-of-order writes leave an "incompleted BDF entry" (bdf_err_type = 1).
+     */
+    writel(0U, entry_base + 0x00);
+    writel(0U, entry_base + 0x04);
+    writel(0U, entry_base + 0x08);
+    writel(0U, entry_base + 0x0C);
+    writel(0U, entry_base + 0x10);
+    writel(0U, entry_base + 0x14);
+    (void)readl(entry_base + 0x10);
+
+    if (prot_and_size != 0U) {
+        wmb();
+        writel(lower_32_bits(bus_addr), entry_base + 0x00);
+        writel(upper_32_bits(bus_addr), entry_base + 0x04);
+        writel(0U, entry_base + 0x08);                 /* PASID = 0 */
+        writel((u32)SLASH_PCIE_PF, entry_base + 0x0C); /* RID = PF2 */
+        writel(prot_and_size, entry_base + 0x10);      /* RW, prot=0, size */
+        writel(0U, entry_base + 0x14);                 /* SMID = 0 (commit) */
+        (void)readl(entry_base + 0x10);
+    }
+}
+
+static int slash_ctldev_enable_slave_bridge_region(struct slash_ctldev *ctldev)
+{
+    struct pci_dev *pdev = ctldev->pdev;
+    void __iomem *attr;
+    u32 new0_lo, new0_hi, new0_fields, new2_fields;
+
+    if (!ctldev->dma0_attr_iomem) {
+        ctldev->dma0_attr_iomem = pci_iomap_range(
+            pdev, 4, SLASH_CPM5_DMA0_ATTR_BAR4_OFF,
+            SLASH_CPM5_DMA0_ATTR_MAP_LEN);
+        if (!ctldev->dma0_attr_iomem)
+            return -ENOMEM;
+    }
+
+    attr = ctldev->dma0_attr_iomem;
+    new0_lo = readl(attr + SLASH_CPM5_AXIBAR2PCIE_NEW0_LO_OFF);
+    new0_hi = readl(attr + SLASH_CPM5_AXIBAR2PCIE_NEW0_HI_OFF);
+    new0_fields = readl(attr + SLASH_CPM5_AXIBAR2PCIE_NEW0_FIELDS_OFF);
+    new2_fields = readl(attr + SLASH_CPM5_AXIBAR2PCIE_NEW2_FIELDS_OFF);
+
+    /*
+     * Static-shell PDIs built without CPM_PCIE0_PCIE_REGION_2_EN leave
+     * attr_dma_axibar2pciebar_new_0_fields (0xFCE1_173C) at 0 (bar_en=0) and
+     * new_2_fields (0xFCE1_1754, 0xE000_0000) at 0x1 (start_entry=0), causing
+     * all M_AXI_HOST accesses to 0x80_0000_0000 to fail region decode.
+     */
+    if (new0_lo != SLASH_CPM5_AXIBAR2PCIE_NEW0_BASE_LO ||
+        new0_hi != SLASH_CPM5_AXIBAR2PCIE_NEW0_BASE_HI ||
+        new0_fields != SLASH_CPM5_AXIBAR2PCIE_NEW0_FIELDS_32M_8W ||
+        (new2_fields & 1U) != 0U) {
+        writel(0U, attr + SLASH_CPM5_DMA0_ATTR_WPROTP_OFF);
+        writel(0U, attr + SLASH_CPM5_AXIBAR2PCIE_NEW2_FIELDS_OFF);
+        writel(SLASH_CPM5_AXIBAR2PCIE_NEW0_BASE_LO,
+               attr + SLASH_CPM5_AXIBAR2PCIE_NEW0_LO_OFF);
+        writel(SLASH_CPM5_AXIBAR2PCIE_NEW0_BASE_HI,
+               attr + SLASH_CPM5_AXIBAR2PCIE_NEW0_HI_OFF);
+        writel(SLASH_CPM5_AXIBAR2PCIE_NEW0_FIELDS_32M_8W,
+               attr + SLASH_CPM5_AXIBAR2PCIE_NEW0_FIELDS_OFF);
+        new0_fields = readl(attr + SLASH_CPM5_AXIBAR2PCIE_NEW0_FIELDS_OFF);
+        dev_info(&pdev->dev,
+                 "ctldev: enabled CPM5 Slave Bridge Region 2 (0x80_0000_0000, fields=0x%08x)\n",
+                 new0_fields);
+    }
+
+    return 0;
+}
+
 void slash_ctldev_destroy(struct pci_dev *pdev)
 {
     struct slash_ctldev *ctldev = pci_get_drvdata(pdev);
+    unsigned int i;
 
     if (!ctldev)
         return;
@@ -275,6 +482,27 @@ void slash_ctldev_destroy(struct pci_dev *pdev)
 
     mutex_lock(&ctldev->lock);
     ctldev->dead = true;
+    for (i = 0; i < SLASH_CPM5_BDF_MAX_ENTRIES; ++i) {
+        if (ctldev->bdf_page_iomem && ctldev->bound_rings[i]) {
+            void __iomem *entry_base =
+                ctldev->bdf_page_iomem +
+                (SLASH_CPM5_BDF_TABLE_BAR4_OFF & ~PAGE_MASK) +
+                i * SLASH_CPM5_BDF_TABLE_STRIDE;
+            slash_ctldev_write_bdf_entry(entry_base, 0ULL, 0U);
+        }
+        if (ctldev->bound_rings[i]) {
+            slash_host_ring_put(ctldev->bound_rings[i]);
+            ctldev->bound_rings[i] = NULL;
+        }
+    }
+    if (ctldev->bdf_page_iomem) {
+        pci_iounmap(pdev, ctldev->bdf_page_iomem);
+        ctldev->bdf_page_iomem = NULL;
+    }
+    if (ctldev->dma0_attr_iomem) {
+        pci_iounmap(pdev, ctldev->dma0_attr_iomem);
+        ctldev->dma0_attr_iomem = NULL;
+    }
     mutex_unlock(&ctldev->lock);
 
     slash_chrdev_del(&ctldev->cdev, ctldev->device);
@@ -444,6 +672,256 @@ static long slash_ctldev_ioctl(struct slash_ctldev *ctldev, unsigned int op,
         if (user_size > sizeof(info)) {
             size_t extra = user_size - sizeof(info);
             void __user *dst = (void __user *)((unsigned long)arg + sizeof(info));
+
+            if (clear_user(dst, extra))
+                return -EFAULT;
+        }
+        return 0;
+    }
+
+    case SLASH_CTLDEV_IOCTL_ALLOC_HOST_RING: {
+        struct slash_ioctl_host_ring req = {0};
+        struct slash_host_ring *ring;
+        struct page *base_page;
+        struct file *file;
+        unsigned long nr_pages, i;
+        unsigned int order;
+        u64 length;
+        u32 user_size = 0;
+        size_t copy_size;
+        int fd;
+
+        if (copy_from_user(&user_size, (void __user *)arg, sizeof(user_size)))
+            return -EFAULT;
+        if (user_size < SLASH_IOCTL_HOST_RING_MIN_SIZE ||
+            user_size < SLASH_IOCTL_HOST_RING_RESPONSE_SIZE)
+            return -EINVAL;
+
+        copy_size = min_t(size_t, user_size, sizeof(req));
+        if (copy_from_user(&req, (void __user *)arg, copy_size))
+            return -EFAULT;
+        if (user_size > sizeof(req)) {
+            int zeroed = check_zeroed_user(
+                (void __user *)((unsigned long)arg + sizeof(req)),
+                user_size - sizeof(req));
+            if (zeroed < 0)
+                return zeroed;
+            if (!zeroed)
+                return -E2BIG;
+        }
+        if (req.flags & ~O_CLOEXEC)
+            return -EINVAL;
+
+        length = req.length ? req.length : SLASH_HOST_RING_DEFAULT_BYTES;
+        if (length < PAGE_SIZE || length > SLASH_HOST_RING_MAX_BYTES ||
+            !is_power_of_2(length))
+            return -EINVAL;
+
+        order = get_order(length);
+        nr_pages = (unsigned long)(length >> PAGE_SHIFT);
+
+        ring = kzalloc(sizeof(*ring), GFP_KERNEL);
+        if (!ring)
+            return -ENOMEM;
+
+        ring->pages = kvmalloc_array(nr_pages, sizeof(*ring->pages), GFP_KERNEL);
+        if (!ring->pages) {
+            kfree(ring);
+            return -ENOMEM;
+        }
+
+        base_page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+        if (!base_page) {
+            kvfree(ring->pages);
+            kfree(ring);
+            return -ENOMEM;
+        }
+        split_page(base_page, order);
+        for (i = 0; i < nr_pages; ++i)
+            ring->pages[i] = nth_page(base_page, i);
+
+        ring->dma_addr = dma_map_page(&pdev->dev, base_page, 0,
+                                      (size_t)length, DMA_BIDIRECTIONAL);
+        if (dma_mapping_error(&pdev->dev, ring->dma_addr)) {
+            for (i = 0; i < nr_pages; ++i)
+                __free_page(ring->pages[i]);
+            kvfree(ring->pages);
+            kfree(ring);
+            return -ENOMEM;
+        }
+
+        kref_init(&ring->ref);
+        ring->pdev = pci_dev_get(pdev);
+        ring->nr_pages = nr_pages;
+        ring->size = (size_t)length;
+
+        fd = get_unused_fd_flags(O_RDWR | (req.flags & O_CLOEXEC));
+        if (fd < 0) {
+            slash_host_ring_put(ring);
+            return fd;
+        }
+
+        file = anon_inode_getfile("[slash_host_ring]", &slash_host_ring_fops,
+                                  ring, O_RDWR | (req.flags & O_CLOEXEC));
+        if (IS_ERR(file)) {
+            put_unused_fd(fd);
+            slash_host_ring_put(ring);
+            return PTR_ERR(file);
+        }
+
+        req.size = sizeof(req);
+        req.length = length;
+        req.dma_addr = (u64)ring->dma_addr;
+
+        copy_size = min_t(size_t, user_size, sizeof(req));
+        if (copy_to_user((void __user *)arg, &req, copy_size)) {
+            fput(file); /* drops ring ref via slash_host_ring_fop_release */
+            put_unused_fd(fd);
+            return -EFAULT;
+        }
+        if (user_size > sizeof(req)) {
+            size_t extra = user_size - sizeof(req);
+            void __user *dst = (void __user *)((unsigned long)arg + sizeof(req));
+
+            if (clear_user(dst, extra)) {
+                fput(file);
+                put_unused_fd(fd);
+                return -EFAULT;
+            }
+        }
+
+        fd_install(fd, file);
+        return fd;
+    }
+
+    case SLASH_CTLDEV_IOCTL_BIND_SLAVE_BRIDGE: {
+        struct slash_ioctl_bind_slave_bridge req = {0};
+        struct slash_host_ring *new_ring = NULL;
+        struct slash_host_ring *old_ring = NULL;
+        void __iomem *entry_base;
+        u64 bus_addr = 0;
+        u64 window_bytes = 0;
+        u32 user_size = 0;
+        size_t copy_size;
+
+        if (!capable(CAP_SYS_RAWIO))
+            return -EPERM;
+        if (copy_from_user(&user_size, (void __user *)arg, sizeof(user_size)))
+            return -EFAULT;
+        if (user_size < SLASH_IOCTL_BIND_SLAVE_BRIDGE_MIN_SIZE)
+            return -EINVAL;
+
+        copy_size = min_t(size_t, user_size, sizeof(req));
+        if (copy_from_user(&req, (void __user *)arg, copy_size))
+            return -EFAULT;
+        if (user_size > sizeof(req)) {
+            int zeroed = check_zeroed_user(
+                (void __user *)((unsigned long)arg + sizeof(req)),
+                user_size - sizeof(req));
+            if (zeroed < 0)
+                return zeroed;
+            if (!zeroed)
+                return -E2BIG;
+        }
+
+        if (req.entry_index >= SLASH_CPM5_BDF_MAX_ENTRIES)
+            return -EINVAL;
+
+        if (req.target_type == SLASH_SLAVE_BRIDGE_TARGET_HOST_RING) {
+            struct file *rf = fget(req.target_fd);
+            struct slash_host_ring *ring;
+
+            if (!rf)
+                return -EBADF;
+            if (rf->f_op != &slash_host_ring_fops) {
+                fput(rf);
+                return -EINVAL;
+            }
+            ring = rf->private_data;
+            if (!ring || ring->pdev != pdev) {
+                fput(rf);
+                return -EXDEV;
+            }
+            slash_host_ring_get(ring);
+            fput(rf);
+            new_ring = ring;
+            bus_addr = (u64)ring->dma_addr;
+            window_bytes = (u64)ring->size;
+        } else if (req.target_type == SLASH_SLAVE_BRIDGE_TARGET_EXTERNAL) {
+            if (req.target_fd != -1)
+                return -EOPNOTSUPP;
+            bus_addr = req.bus_addr;
+            window_bytes = req.window_bytes;
+        } else {
+            return -EINVAL;
+        }
+
+        if (window_bytes != 0) {
+            if (!IS_ALIGNED(bus_addr, SZ_4K) ||
+                !IS_ALIGNED(window_bytes, SZ_4K) ||
+                (window_bytes >> 12) == 0 ||
+                (window_bytes >> 12) > 0x03FFFFFFULL) {
+                slash_host_ring_put(new_ring);
+                return -EINVAL;
+            }
+        }
+
+        if (!ctldev->bars[4].active || !ctldev->bars[4].mmio ||
+            ctldev->bars[4].raw_len < SLASH_PF2_BAR4_CPM5_CSR_MIN_LEN) {
+            dev_err(&pdev->dev,
+                    "ctldev: PF2 BAR4 raw_len=%pa lacks CPM5_DMA0_CSR remap (>= 0x%llx)\n",
+                    &ctldev->bars[4].raw_len,
+                    (unsigned long long)SLASH_PF2_BAR4_CPM5_CSR_MIN_LEN);
+            slash_host_ring_put(new_ring);
+            return -ENODEV;
+        }
+
+        if (window_bytes != 0) {
+            int err = slash_ctldev_enable_slave_bridge_region(ctldev);
+
+            if (err) {
+                slash_host_ring_put(new_ring);
+                return err;
+            }
+        }
+
+        if (!ctldev->bdf_page_iomem) {
+            ctldev->bdf_page_iomem = pci_iomap_range(
+                pdev, 4, SLASH_CPM5_BDF_TABLE_BAR4_OFF & PAGE_MASK, PAGE_SIZE);
+            if (!ctldev->bdf_page_iomem) {
+                slash_host_ring_put(new_ring);
+                return -ENOMEM;
+            }
+        }
+
+        entry_base = ctldev->bdf_page_iomem +
+                     (SLASH_CPM5_BDF_TABLE_BAR4_OFF & ~PAGE_MASK) +
+                     req.entry_index * SLASH_CPM5_BDF_TABLE_STRIDE;
+
+        if (window_bytes != 0) {
+            u32 pages_4k = (u32)(window_bytes >> 12) & 0x03FFFFFFU;
+            u32 prot_and_size = 0xC0000000U | pages_4k;
+
+            slash_ctldev_write_bdf_entry(entry_base, bus_addr, prot_and_size);
+        } else {
+            slash_ctldev_write_bdf_entry(entry_base, 0ULL, 0U);
+        }
+
+        old_ring = ctldev->bound_rings[req.entry_index];
+        ctldev->bound_rings[req.entry_index] = new_ring;
+        if (old_ring)
+            slash_host_ring_put(old_ring);
+
+        req.size = sizeof(req);
+        req.bus_addr = bus_addr;
+        req.window_bytes = window_bytes;
+
+        copy_size = min_t(size_t, user_size, sizeof(req));
+        if (copy_to_user((void __user *)arg, &req, copy_size))
+            return -EFAULT;
+        if (user_size > sizeof(req)) {
+            size_t extra = user_size - sizeof(req);
+            void __user *dst = (void __user *)((unsigned long)arg + sizeof(req));
 
             if (clear_user(dst, extra))
                 return -EFAULT;

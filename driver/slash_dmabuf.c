@@ -333,6 +333,15 @@ static struct dma_buf *slash_bar_dmabuf_export(struct pci_dev *pdev, int bar_num
             return ERR_PTR(-ENODEV);
         }
         len = pci_resource_len(pdev, bar_number);
+        /*
+         * Security isolation: PF2 BAR4 maps CPM5_DMA0_CSR (Slave Bridge BDF
+         * Table) at +0x0100_0000.  Cap the userspace dma-buf export to the
+         * low 1 MiB (clk_wizard_slash, clk_wizard_service, build_id_gpio) so
+         * BDF Table programming stays strictly inside kernel ioctl paths.
+         */
+        if (PCI_FUNC(pdev->devfn) == SLASH_PCIE_PF && bar_number == 4 &&
+            len > SLASH_PF2_BAR4_USER_MAX_LEN)
+            len = SLASH_PF2_BAR4_USER_MAX_LEN;
     }
 
     dev_dbg(&pdev->dev, "slash: exporting BAR%d as dma-buf (size=%pa)\n", bar_number, &len);

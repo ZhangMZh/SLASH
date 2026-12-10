@@ -34,8 +34,13 @@
 struct dma_buf;
 struct slash_ioctl_p2p_info;
 
+enum slash_p2p_aperture {
+    SLASH_P2P_APERTURE_HBM = 0,
+    SLASH_P2P_APERTURE_PL_FAST = 1,
+};
+
 /**
- * struct slash_p2p_region - State for one PF3 P2P HBM BAR window.
+ * struct slash_p2p_region - State for one PF3 P2P BAR window (HBM or PL_FAST).
  *
  * The PF3 PCI binding and each exported range dma-buf own a kref.
  * A reference preserves this software object, not hardware across
@@ -46,6 +51,7 @@ struct slash_p2p_region {
     struct mutex lock;
     struct pci_dev *pdev;
     unsigned int bar;
+    enum slash_p2p_aperture aperture;
     resource_size_t start;
     resource_size_t len;
     bool prefetchable;

@@ -32,16 +32,21 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 
+#include "slash_config.h"
+
+struct slash_host_ring;
+
 /**
  * struct slash_ctldev_bar - Per-BAR metadata cached during probe.
  * @active: 1 if the BAR is present (has a non-zero start address).
  * @mmio:   1 if the BAR is a memory-mapped I/O region (IORESOURCE_MEM).
  *          I/O-port BARs are tracked but not exported to userspace.
- * @start:  Physical/bus start address of the BAR.
- * @end:    Physical/bus end address of the BAR (inclusive).
- * @len:    Size of the BAR in bytes.
- * @dmabuf: dma-buf exporter for this BAR, or NULL if the BAR is not
- *          MMIO.  Created during probe, destroyed during remove.
+ * @start:   Physical/bus start address of the BAR.
+ * @end:     User-visible end address of the BAR (inclusive).
+ * @len:     User-visible size of the BAR in bytes (capped at 1 MiB for PF2 BAR4).
+ * @raw_len: Full physical PCI BAR resource length in bytes.
+ * @dmabuf:  dma-buf exporter for this BAR, or NULL if the BAR is not
+ *           MMIO.  Created during probe, destroyed during remove.
  */
 struct slash_ctldev_bar {
     unsigned int active : 1;
@@ -49,6 +54,7 @@ struct slash_ctldev_bar {
     resource_size_t start;
     resource_size_t end;
     resource_size_t len;
+    resource_size_t raw_len;
 
     struct dma_buf *dmabuf;
 };
@@ -63,6 +69,11 @@ struct slash_ctldev_bar {
  * @slot:   Stable board number shared with the matching PF1 endpoint.
  * @dead:   Set during remove; all subsequent opens/ioctls return -ENODEV.
  * @bars:   Cached BAR metadata for all standard PCI BARs (0-5).
+ * @dma0_attr_iomem: Kernel-only iomap of CPM5_DMA0_ATTR inside PF2 BAR4
+ *                   (+0x01E1_0000, 8 KiB) used to enable Slave Bridge Region 2.
+ * @bdf_page_iomem: Kernel-only iomap of the 4 KiB page containing the CPM5
+ *                  Slave Bridge BDF Table inside PF2 BAR4 (+0x01E2_2000).
+ * @bound_rings:    Active Host DMA Ring references pinned per BDF Table entry.
  *
  * Allocated during probe, stored via pci_set_drvdata(), and freed
  * during remove.
@@ -78,6 +89,9 @@ struct slash_ctldev {
     int slot;
     bool dead;
     struct slash_ctldev_bar bars[PCI_STD_NUM_BARS];
+    void __iomem *dma0_attr_iomem;
+    void __iomem *bdf_page_iomem;
+    struct slash_host_ring *bound_rings[SLASH_CPM5_BDF_MAX_ENTRIES];
 };
 
 /**
