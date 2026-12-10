@@ -26,18 +26,21 @@ def test_gen4_shell_preserves_all_host_functions(shell):
     assert config["CPM_PCIE0_PF2_MSIX_CAP_TABLE_BIR"] == "BAR_3:2"
     assert config["CPM_PCIE0_PF2_MSIX_CAP_PBA_BIR"] == "BAR_3:2"
     # BAR0 is unchanged. Service retains its historical BAR2->DDR mapping;
-    # compute exposes dual-ingress HBM aliases on BAR2 (NoC0) and BAR4 (NoC1).
-    bars = [(0, "0x4000000000")]
+    # compute exposes 32 GiB HBM on BAR2 (NoC0) and 128 MiB P2P PL window on BAR4 (NoC1).
+    bars = [(0, "0x4000000000", "Gigabytes", "32")]
     if shell == "service":
-        bars.append((2, "0x60000000000"))
+        bars.append((2, "0x60000000000", "Gigabytes", "32"))
     else:
-        bars.extend([(2, "0x0000004000000000"), (4, "0x0000004000000000")])
-    for bar, address in bars:
+        bars.extend([
+            (2, "0x0000004000000000", "Gigabytes", "32"),
+            (4, "0x0000020300000000", "Megabytes", "128"),
+        ])
+    for bar, address, scale, size in bars:
         prefix = f"CPM_PCIE0_PF3_BAR{bar}_QDMA_"
         assert config[prefix + "64BIT"] == "1"
         assert config[prefix + "PREFETCHABLE"] == "1"
-        assert config[prefix + "SCALE"] == "Gigabytes"
-        assert config[prefix + "SIZE"] == "32"
+        assert config[prefix + "SCALE"] == scale
+        assert config[prefix + "SIZE"] == size
         assert config[f"CPM_PCIE0_PF3_PCIEBAR2AXIBAR_QDMA_{bar}"] == address
         if shell == "compute" and bar in (2, 4):
             assert config[prefix + "TYPE"] == "AXI_Bridge_Master"

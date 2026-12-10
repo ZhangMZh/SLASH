@@ -132,6 +132,9 @@ if { $bCheckIPs == 1 } {
 xilinx.com:hls:hbm_bandwidth:1.0\
 xilinx.com:ip:smartconnect:1.0\
 xilinx.com:ip:axi_noc:1.1\
+xilinx.com:ip:axi_bram_ctrl:4.1\
+xilinx.com:ip:emb_mem_gen:1.0\
+xilinx.com:ip:axi_gpio:2.0\
 xilinx.com:ip:c_shift_ram:12.0\
 xilinx.com:inline_hdl:ilreduced_logic:1.0\
 xilinx.com:ip:proc_sys_reset:5.0\
@@ -1089,10 +1092,18 @@ proc create_root_design { parentCell } {
    ] $S_AXILITE_INI
   set_property APERTURES {{0x202_0000_0000 128M}} [get_bd_intf_ports S_AXILITE_INI]
 
+  set S_P2P_PL_INI [ create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:inimm_rtl:1.0 S_P2P_PL_INI ]
+  set_property -dict [ list \
+   CONFIG.COMPUTED_STRATEGY {load} \
+   CONFIG.INI_STRATEGY {load} \
+   ] $S_P2P_PL_INI
+  set_property APERTURES {{0x203_0000_0000 128M}} [get_bd_intf_ports S_P2P_PL_INI]
+
   set QDMA_SLAVE_BRIDGE_0 [ create_bd_intf_port -mode Master -vlnv xilinx.com:interface:inimm_rtl:1.0 QDMA_SLAVE_BRIDGE_0 ]
   set_property -dict [ list \
    CONFIG.INI_STRATEGY {driver} \
    ] $QDMA_SLAVE_BRIDGE_0
+  set_property APERTURES {{0x80_0000_0000 4G}} [get_bd_intf_ports QDMA_SLAVE_BRIDGE_0]
 
   set M04_INI [ create_bd_intf_port -mode Master -vlnv xilinx.com:interface:inimm_rtl:1.0 M04_INI ]
   set_property -dict [ list \
@@ -2701,7 +2712,7 @@ proc create_root_design { parentCell } {
  ] [get_bd_intf_pins /axi_noc_1/M00_INI]
 
   set_property -dict [ list \
-   CONFIG.CONNECTIONS {M00_INI {read_bw {500} write_bw {500}}} \
+   CONFIG.CONNECTIONS {M00_INI {read_bw {12800} write_bw {12800} read_avg_burst {32} write_avg_burst {32}}} \
    CONFIG.NOC_PARAMS {} \
    CONFIG.CATEGORY {pl} \
  ] [get_bd_intf_pins /axi_noc_1/S00_AXI]
@@ -2709,6 +2720,57 @@ proc create_root_design { parentCell } {
   set_property -dict [ list \
    CONFIG.ASSOCIATED_BUSIF {S00_AXI} \
  ] [get_bd_pins /axi_noc_1/aclk0]
+
+  # Create instance: p2p_pl_noc, and set properties
+  set p2p_pl_noc [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_noc:1.1 p2p_pl_noc ]
+  set_property -dict [list \
+    CONFIG.NUM_NSI {1} \
+    CONFIG.NUM_SI {0} \
+  ] $p2p_pl_noc
+
+  set_property -dict [ list \
+   CONFIG.DATA_WIDTH {512} \
+   CONFIG.APERTURES {{0x203_0000_0000 128M}} \
+   CONFIG.CATEGORY {pl} \
+ ] [get_bd_intf_pins /p2p_pl_noc/M00_AXI]
+
+  set_property -dict [ list \
+   CONFIG.INI_STRATEGY {load} \
+   CONFIG.CONNECTIONS {M00_AXI {read_bw {12800} write_bw {12800} read_avg_burst {32} write_avg_burst {32}}} \
+ ] [get_bd_intf_pins /p2p_pl_noc/S00_INI]
+
+  set_property -dict [ list \
+   CONFIG.ASSOCIATED_BUSIF {M00_AXI} \
+ ] [get_bd_pins /p2p_pl_noc/aclk0]
+
+  # Create instance: p2p_pl_sc (2-MI SmartConnect for default 256 KiB URAM + 64 KiB window anchor)
+  set p2p_pl_sc [ create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 p2p_pl_sc ]
+  set_property -dict [list \
+    CONFIG.NUM_CLKS {1} \
+    CONFIG.NUM_MI {2} \
+    CONFIG.NUM_SI {1} \
+  ] $p2p_pl_sc
+
+  # Create instance: p2p_pl_default_uram_ctrl + p2p_pl_default_uram (256 KiB URAM)
+  set p2p_pl_default_uram_ctrl [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl:4.1 p2p_pl_default_uram_ctrl ]
+  set_property -dict [list \
+    CONFIG.DATA_WIDTH {512} \
+    CONFIG.SINGLE_PORT_BRAM {1} \
+  ] $p2p_pl_default_uram_ctrl
+
+  set p2p_pl_default_uram [ create_bd_cell -type ip -vlnv xilinx.com:ip:emb_mem_gen:1.0 p2p_pl_default_uram ]
+  set_property -dict [list \
+    CONFIG.MEMORY_PRIMITIVE {URAM} \
+    CONFIG.MEMORY_TYPE {Single_Port_RAM} \
+  ] $p2p_pl_default_uram
+
+  # Create instance: p2p_pl_window_anchor (64 KiB anchor at 0x203_07FF_0000)
+  set p2p_pl_window_anchor [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio:2.0 p2p_pl_window_anchor ]
+  set_property -dict [list \
+    CONFIG.C_ALL_OUTPUTS {1} \
+    CONFIG.C_GPIO_WIDTH  {1} \
+    CONFIG.C_IS_DUAL     {0} \
+  ] $p2p_pl_window_anchor
 
   # Create instance: rst_spine_sync, the reset spine's entry from the static region
   set rst_spine_sync [ create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 rst_spine_sync ]
@@ -2978,6 +3040,11 @@ proc create_root_design { parentCell } {
 
   # Create interface connections
   connect_bd_intf_net -intf_net S_AXILITE_INI_1 [get_bd_intf_ports S_AXILITE_INI] [get_bd_intf_pins axi_noc_0/S00_INI]
+  connect_bd_intf_net -intf_net S_P2P_PL_INI_1 [get_bd_intf_ports S_P2P_PL_INI] [get_bd_intf_pins p2p_pl_noc/S00_INI]
+  connect_bd_intf_net -intf_net p2p_pl_noc_M00_AXI [get_bd_intf_pins p2p_pl_noc/M00_AXI] [get_bd_intf_pins p2p_pl_sc/S00_AXI]
+  connect_bd_intf_net -intf_net p2p_pl_sc_M00_AXI [get_bd_intf_pins p2p_pl_sc/M00_AXI] [get_bd_intf_pins p2p_pl_default_uram_ctrl/S_AXI]
+  connect_bd_intf_net -intf_net p2p_pl_sc_M01_AXI [get_bd_intf_pins p2p_pl_sc/M01_AXI] [get_bd_intf_pins p2p_pl_window_anchor/S_AXI]
+  connect_bd_intf_net -intf_net p2p_pl_default_uram_porta [get_bd_intf_pins p2p_pl_default_uram_ctrl/BRAM_PORTA] [get_bd_intf_pins p2p_pl_default_uram/BRAM_PORTA]
   connect_bd_intf_net -intf_net axi_noc_0_M00_AXI [get_bd_intf_pins axi_noc_0/M00_AXI] [get_bd_intf_pins smartconnect_0/S00_AXI]
   connect_bd_intf_net -intf_net axi_noc_1_M00_INI [get_bd_intf_ports QDMA_SLAVE_BRIDGE_0] [get_bd_intf_pins axi_noc_1/M00_INI]
   connect_bd_intf_net -intf_net ddr_bandwidth_64_m_axi_gmem0 [get_bd_intf_pins ddr_bandwidth_64/m_axi_gmem0] [get_bd_intf_pins ddr_noc_0/S00_AXI]
@@ -3557,6 +3624,10 @@ proc create_root_design { parentCell } {
   [get_bd_pins hbm_sc_63/aclk] \
   [get_bd_pins axi_noc_1/aclk0] \
   [get_bd_pins axi_noc_0/aclk0] \
+  [get_bd_pins p2p_pl_noc/aclk0] \
+  [get_bd_pins p2p_pl_sc/aclk] \
+  [get_bd_pins p2p_pl_default_uram_ctrl/s_axi_aclk] \
+  [get_bd_pins p2p_pl_window_anchor/s_axi_aclk] \
   [get_bd_pins rst_spine_sync/slowest_sync_clk] \
   [get_bd_pins rst_repl_hbm_sc/CLK] \
   [get_bd_pins rst_repl_hbm_bw/CLK] \
@@ -3726,6 +3797,9 @@ proc create_root_design { parentCell } {
   [get_bd_pins smartconnect_3/aresetn] \
   [get_bd_pins smartconnect_4/aresetn] \
   [get_bd_pins smartconnect_5/aresetn] \
+  [get_bd_pins p2p_pl_sc/aresetn] \
+  [get_bd_pins p2p_pl_default_uram_ctrl/s_axi_aresetn] \
+  [get_bd_pins p2p_pl_window_anchor/s_axi_aresetn] \
   [get_bd_pins axi_dbg_hub_0/aresetn] \
   [get_bd_pins ddr_bandwidth_64/ap_rst_n] \
   [get_bd_pins ddr_bandwidth_65/ap_rst_n] \
@@ -4037,7 +4111,9 @@ proc create_root_design { parentCell } {
   assign_bd_address -offset 0x004000000000 -range 0x000800000000 -target_address_space [get_bd_addr_spaces hbm_bandwidth_69/Data_m_axi_gmem0] [get_bd_addr_segs HBM_VNOC_INI_05/Reg] -force
   assign_bd_address -offset 0x004000000000 -range 0x000800000000 -target_address_space [get_bd_addr_spaces hbm_bandwidth_70/Data_m_axi_gmem0] [get_bd_addr_segs HBM_VNOC_INI_06/Reg] -force
   assign_bd_address -offset 0x004000000000 -range 0x000800000000 -target_address_space [get_bd_addr_spaces hbm_bandwidth_71/Data_m_axi_gmem0] [get_bd_addr_segs HBM_VNOC_INI_07/Reg] -force
-  assign_bd_address -offset 0x00000000 -range 0x00010000000000000000 -with_name SEG_QDMA_SLAVE_BRIDGE_Reg -target_address_space [get_bd_addr_spaces traffic_virt_4/Data_m_axi_gmem0] [get_bd_addr_segs QDMA_SLAVE_BRIDGE_0/Reg] -force
+  assign_bd_address -offset 0x008000000000 -range 0x000100000000 -with_name SEG_QDMA_SLAVE_BRIDGE_Reg -target_address_space [get_bd_addr_spaces traffic_virt_4/Data_m_axi_gmem0] [get_bd_addr_segs QDMA_SLAVE_BRIDGE_0/Reg] -force
+  assign_bd_address -offset 0x020300000000 -range 0x00040000 -target_address_space [get_bd_addr_spaces S_P2P_PL_INI] [get_bd_addr_segs p2p_pl_default_uram_ctrl/S_AXI/Mem0] -force
+  assign_bd_address -offset 0x020307FF0000 -range 0x00010000 -target_address_space [get_bd_addr_spaces S_P2P_PL_INI] [get_bd_addr_segs p2p_pl_window_anchor/S_AXI/Reg] -force
   assign_bd_address -offset 0x060000000000 -range 0x000800000000 -target_address_space [get_bd_addr_spaces ddr_bandwidth_68/Data_m_axi_gmem0] [get_bd_addr_segs M04_INI/Reg] -force
   assign_bd_address -offset 0x060000000000 -range 0x000800000000 -target_address_space [get_bd_addr_spaces ddr_bandwidth_69/Data_m_axi_gmem0] [get_bd_addr_segs M05_INI/Reg] -force
   assign_bd_address -offset 0x060000000000 -range 0x000800000000 -target_address_space [get_bd_addr_spaces ddr_bandwidth_70/Data_m_axi_gmem0] [get_bd_addr_segs M06_INI/Reg] -force
