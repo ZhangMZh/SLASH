@@ -49,6 +49,13 @@ def create_sim_project(config: LinkerConfiguration) -> None:
                 pass
 
     # Copy all kernels into the IP repository
+    config.ip_repository.mkdir(parents=True, exist_ok=True)
+    p2p_mbox_repo = config.ip_repository / "p2p_mbox_v1_0"
+    if not p2p_mbox_repo.exists():
+        export_package(
+            "slashkit.resources.base.common.iprepo.p2p_mbox_v1_0",
+            p2p_mbox_repo,
+        )
     for kernel in config.kernels:
         shutil.copytree(kernel.component_xml_path.parent,
                         config.ip_repository / kernel.name)
@@ -78,8 +85,15 @@ def build_sim_project(config: LinkerConfiguration) -> None:
     if not xsim_dir.exists():
         raise FileNotFoundError(f"XSIM dir not found: {xsim_dir}")
 
-    subprocess.run(["./compile.sh"], cwd=str(xsim_dir), check=True)
-    subprocess.run(["./elaborate.sh"], cwd=str(xsim_dir), check=True)
+    sim_env = os.environ.copy()
+    multiarch_lib = "/usr/lib/x86_64-linux-gnu"
+    if os.path.isdir(multiarch_lib):
+        cur_lib_path = sim_env.get("LIBRARY_PATH", "")
+        if multiarch_lib not in cur_lib_path.split(":"):
+            sim_env["LIBRARY_PATH"] = f"{multiarch_lib}:{cur_lib_path}" if cur_lib_path else multiarch_lib
+
+    subprocess.run(["./compile.sh"], cwd=str(xsim_dir), env=sim_env, check=True)
+    subprocess.run(["./elaborate.sh"], cwd=str(xsim_dir), env=sim_env, check=True)
 
     cmake_build_dir = config.build_dir / "build"
 

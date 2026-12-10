@@ -31,9 +31,11 @@ def build_host_smartconnect_context(
     *,
     max_si: int = 16,
     base_name: str = "host_sc_m",
+    extra_sources: List[str] | None = None,
 ) -> dict:
     """
-    Plan connections for kernels that target HOST (QDMA slave bridge).
+    Plan connections for kernels (and built-in IPs such as p2p_mbox_0) that target
+    HOST (QDMA slave bridge).
     Sink is the NoC pin: /qdma_slave_bridge_noc/S00_AXI
 
     Returns:
@@ -49,6 +51,8 @@ def build_host_smartconnect_context(
             if (str(tgt.get("domain", "")).upper() == "HOST"
                     and inst.kernel.port(k_port).ptype == BusType.AXI4FULL):
                 host_sources.append(f"{inst.name}/{k_port}")
+    if extra_sources:
+        host_sources.extend(extra_sources)
 
     host_direct: List[dict] = []
     host_smart_nodes: List[dict] = []

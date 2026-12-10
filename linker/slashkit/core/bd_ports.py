@@ -183,6 +183,8 @@ def _infer_domain_index(logical_name: str) -> Tuple[Optional[str], Optional[int]
         return "MEM", None
     if ln.upper() == "HOST":
         return "HOST", None
+    if ln.upper() in ("P2P_PL", "S_P2P_PL_INI"):
+        return "P2P_PL", None
     m = _RE_LOGICAL_MEM.match(ln)
     if m:
         return m.group(1).upper(), int(m.group(2))
@@ -327,8 +329,10 @@ def generate_bd_port_lines(
     # VIRT
     for i in range(num_virt):
         lines.append(f"VIRT{i}:VIRT_AXI_{i:02d} AXI4FULL")
-    # Control + clocks/resets
+    # Control + host + P2P PL + clocks/resets
     lines += [
+        "HOST:QDMA_SLAVE_BRIDGE_0 AXI4FULL",
+        "P2P_PL:S_P2P_PL_INI AXI4FULL 512",
         "S_AXI_CTRL:S_AXI_CTRL AXILITE 32",
         "clock:ap_clk CLOCK",
         "reset:ap_rst_n RESET",

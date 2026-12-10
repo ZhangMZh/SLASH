@@ -99,6 +99,31 @@ connect_bd_intf_net [get_bd_intf_pins bram_ctrl_ddr/BRAM_PORTB] [get_bd_intf_pin
 set {{ k.name }} [ create_bd_cell -type ip -vlnv {{ k.vlnv }} {{ k.name }} ]
 {% endfor %}
 
+{% if sim_ctrl_anchor_enabled|default(false) %}
+set sim_ctrl_anchor [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio:2.0 sim_ctrl_anchor ]
+set_property -dict [list CONFIG.C_ALL_OUTPUTS {1} CONFIG.C_GPIO_WIDTH {1} CONFIG.C_IS_DUAL {0}] $sim_ctrl_anchor
+connect_bd_net [get_bd_ports clk] [get_bd_pins sim_ctrl_anchor/s_axi_aclk]
+connect_bd_net [get_bd_ports rst] [get_bd_pins sim_ctrl_anchor/s_axi_aresetn]
+{% endif %}
+
+{% if p2p_mbox_enabled|default(false) %}
+set {{ p2p_mbox_inst }} [ create_bd_cell -type ip -vlnv {{ p2p_mbox_vlnv }} {{ p2p_mbox_inst }} ]
+connect_bd_net [get_bd_ports clk] [get_bd_pins {{ p2p_mbox_inst }}/aclk]
+connect_bd_net [get_bd_ports rst] [get_bd_pins {{ p2p_mbox_inst }}/aresetn]
+{% if not p2p_mbox_out_connected|default(false) %}
+set p2p_tready_one [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 p2p_tready_one ]
+connect_bd_net [get_bd_pins p2p_tready_one/dout] [get_bd_pins {{ p2p_mbox_inst }}/axis_out_tready]
+{% endif %}
+
+create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl:4.1 bram_ctrl_host
+set_property -dict [list CONFIG.SINGLE_PORT_BRAM {0} CONFIG.DATA_WIDTH {64} CONFIG.ECC_TYPE {0} CONFIG.READ_LATENCY {50}] [get_bd_cells bram_ctrl_host]
+create_bd_cell -type module -reference sim_mem sim_mem_host
+connect_bd_intf_net [get_bd_intf_pins bram_ctrl_host/BRAM_PORTA] [get_bd_intf_pins sim_mem_host/MEM_PORT_A]
+connect_bd_intf_net [get_bd_intf_pins bram_ctrl_host/BRAM_PORTB] [get_bd_intf_pins sim_mem_host/MEM_PORT_B]
+connect_bd_net [get_bd_ports clk] [get_bd_pins bram_ctrl_host/s_axi_aclk]
+connect_bd_net [get_bd_ports rst] [get_bd_pins bram_ctrl_host/s_axi_aresetn]
+{% endif %}
+
 # --- AXI-Lite SmartConnect fanout tree ---
 {% for sc in axilite_scs %}
 set {{ sc.name }} [ create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect {{ sc.name }} ]
@@ -125,7 +150,7 @@ connect_bd_intf_net [get_bd_intf_pins {{ sc.name }}/{{ mi.slot_name }}] [get_bd_
 set mem_sc [ create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect mem_sc ]
 set_property -dict [list \
   CONFIG.NUM_SI {{ "{" ~ mem_sc_num_si ~ "}" }} \
-  CONFIG.NUM_MI {2} \
+  CONFIG.NUM_MI {{ "{4}" if p2p_mbox_enabled|default(false) else "{2}" }} \
 ] [get_bd_cells mem_sc]
 connect_bd_net [get_bd_ports clk] [get_bd_pins mem_sc/aclk]
 connect_bd_net [get_bd_ports rst] [get_bd_pins mem_sc/aresetn]
@@ -133,6 +158,10 @@ connect_bd_net [get_bd_ports rst] [get_bd_pins mem_sc/aresetn]
 connect_bd_intf_net [get_bd_intf_pins mem_sc/M00_AXI] [get_bd_intf_pins bram_ctrl/S_AXI]
 connect_bd_intf_net [get_bd_intf_pins mem_sc/S00_AXI] [get_bd_intf_ports mem]
 connect_bd_intf_net [get_bd_intf_pins mem_sc/M01_AXI] [get_bd_intf_pins bram_ctrl_ddr/S_AXI]
+{% if p2p_mbox_enabled|default(false) %}
+connect_bd_intf_net [get_bd_intf_pins mem_sc/M02_AXI] [get_bd_intf_pins {{ p2p_mbox_inst }}/s_axi]
+connect_bd_intf_net [get_bd_intf_pins mem_sc/M03_AXI] [get_bd_intf_pins bram_ctrl_host/S_AXI]
+{% endif %}
 connect_bd_net [get_bd_ports clk] [get_bd_pins bram_ctrl/s_axi_aclk]
 connect_bd_net [get_bd_ports rst] [get_bd_pins bram_ctrl/s_axi_aresetn]
 connect_bd_net [get_bd_ports clk] [get_bd_pins bram_ctrl_ddr/s_axi_aclk]
@@ -186,6 +215,10 @@ assign_bd_address -offset {{ a.offset_hex }} -range {{ a.range_hex }} [get_bd_ad
 
 assign_bd_address -offset 0x4000000000 -range 128M [get_bd_addr_segs /bram_ctrl/S_AXI/Mem0] -force
 assign_bd_address -offset 0x60000000000 -range 128M [get_bd_addr_segs /bram_ctrl_ddr/S_AXI/Mem0] -force
+{% if p2p_mbox_enabled|default(false) %}
+assign_bd_address -offset 0x020300000000 -range 512K [get_bd_addr_segs /{{ p2p_mbox_inst }}/s_axi/reg0] -force
+assign_bd_address -offset 0x008000000000 -range 128M [get_bd_addr_segs /bram_ctrl_host/S_AXI/Mem0] -force
+{% endif %}
 save_bd_design
 validate_bd_design
 add_files -norecurse [make_wrapper -files [get_files "${bd_name}.bd"] -top]

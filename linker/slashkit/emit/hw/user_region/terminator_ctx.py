@@ -25,7 +25,9 @@ from slashkit.core.port import BusType
 from slashkit.core.bd_ports import BlockDesignPorts, BdPort
 
 _RX_SKIP_TOP = re.compile(
-    r"^(M\d{2}_INI|HBM_VNOC_INI_\d{2}|HBM_AXI_\d{2})$", re.IGNORECASE)
+    r"^(M\d{2}_INI|HBM_VNOC_INI_\d{2}|HBM_AXI_\d{2}|S_P2P_PL_INI|S_AXILITE_INI|QDMA_SLAVE_BRIDGE(?:_0)?)$",
+    re.IGNORECASE,
+)
 
 
 def _is_bd_port(p: BdPort) -> bool:
@@ -42,8 +44,8 @@ def _want_generic_term(p: BdPort) -> bool:
         return False
     dom = (p.domain or "").upper()
 
-    if dom in ("VIRT", "HOST"):
-        return False  # VIRT/HOST use NoC-side terminators no
+    if dom in ("VIRT", "HOST", "P2P_PL"):
+        return False  # VIRT/HOST/P2P_PL do not use generic BD-port terminators
 
     # Must be a true BD port (not a NoC path)
     if not _is_bd_port(p):

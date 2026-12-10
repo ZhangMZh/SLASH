@@ -122,8 +122,9 @@ update_compile_order -fileset sources_1
   set_property APERTURES {{0x0 2G} {0x500_8000_0000 2G} {0x600_0000_0000 32G}} [get_bd_intf_ports M09_INI]
   set_property APERTURES {{0x0 2G} {0x500_8000_0000 2G} {0x600_0000_0000 32G}} [get_bd_intf_ports M10_INI]
   set_property APERTURES {{0x0 2G} {0x500_8000_0000 2G} {0x600_0000_0000 32G}} [get_bd_intf_ports M11_INI]
-  set_property APERTURES {{0x208_0000_0000 32G}} [get_bd_intf_ports QDMA_SLAVE_BRIDGE_0]
+  set_property APERTURES {{0x80_0000_0000 4G}} [get_bd_intf_ports QDMA_SLAVE_BRIDGE_0]
   set_property APERTURES {{0x202_0000_0000 128M}} [get_bd_intf_ports S_AXILITE_INI]
+  set_property APERTURES {{0x203_0000_0000 128M}} [get_bd_intf_ports S_P2P_PL_INI]
   {% endraw %}
  # Create instance: ddr_noc_0, and set properties
   set ddr_noc_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_noc ddr_noc_0 ]
@@ -611,6 +612,30 @@ update_compile_order -fileset sources_1
  ] [get_bd_pins /axi_noc_0/aclk0]
   {% endraw %}
 
+  # Create instance: p2p_pl_noc, and set properties
+  set p2p_pl_noc [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_noc p2p_pl_noc ]
+  set_property -dict [list \
+    CONFIG.NUM_NSI {1} \
+    CONFIG.NUM_SI {0} \
+  ] $p2p_pl_noc
+
+{% raw %}
+  set_property -dict [ list \
+   CONFIG.DATA_WIDTH {512} \
+   CONFIG.APERTURES {{0x203_0000_0000 128M}} \
+   CONFIG.CATEGORY {pl} \
+ ] [get_bd_intf_pins /p2p_pl_noc/M00_AXI]
+
+  set_property -dict [ list \
+   CONFIG.INI_STRATEGY {load} \
+   CONFIG.CONNECTIONS {M00_AXI {read_bw {12800} write_bw {12800} read_avg_burst {32} write_avg_burst {32}}} \
+ ] [get_bd_intf_pins /p2p_pl_noc/S00_INI]
+
+  set_property -dict [ list \
+   CONFIG.ASSOCIATED_BUSIF {M00_AXI} \
+ ] [get_bd_pins /p2p_pl_noc/aclk0]
+{% endraw %}
+
   # Create instance: qdma_slave_bridge_noc, and set properties
   set qdma_slave_bridge_noc [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_noc qdma_slave_bridge_noc ]
   set_property -dict [list \
@@ -624,7 +649,7 @@ update_compile_order -fileset sources_1
  ] [get_bd_intf_pins /qdma_slave_bridge_noc/M00_INI]
 
   set_property -dict [ list \
-   CONFIG.CONNECTIONS {M00_INI {read_bw {500} write_bw {500}}} \
+   CONFIG.CONNECTIONS {M00_INI {read_bw {12800} write_bw {12800} read_avg_burst {32} write_avg_burst {32}}} \
    CONFIG.NOC_PARAMS {} \
    CONFIG.CATEGORY {pl} \
  ] [get_bd_intf_pins /qdma_slave_bridge_noc/S00_AXI]
@@ -676,6 +701,7 @@ update_compile_order -fileset sources_1
 
   # Create interface connections
   connect_bd_intf_net -intf_net S_AXILITE_INI_1 [get_bd_intf_ports S_AXILITE_INI] [get_bd_intf_pins axi_noc_0/S00_INI]
+  connect_bd_intf_net -intf_net S_P2P_PL_INI_1 [get_bd_intf_ports S_P2P_PL_INI] [get_bd_intf_pins p2p_pl_noc/S00_INI]
   connect_bd_intf_net -intf_net qdma_slave_bridge_noc_M00_INI [get_bd_intf_ports QDMA_SLAVE_BRIDGE_0] [get_bd_intf_pins qdma_slave_bridge_noc/M00_INI]
   connect_bd_intf_net -intf_net ddr_noc_0_M00_INI  [get_bd_intf_ports M00_INI]  [get_bd_intf_pins ddr_noc_0/M00_INI]
   connect_bd_intf_net -intf_net ddr_noc_1_M00_INI  [get_bd_intf_ports M01_INI]  [get_bd_intf_pins ddr_noc_1/M00_INI]
@@ -721,6 +747,7 @@ update_compile_order -fileset sources_1
   [get_bd_pins hbm_vnoc_06/aclk0] \
   [get_bd_pins hbm_vnoc_07/aclk0] \
   [get_bd_pins qdma_slave_bridge_noc/aclk0] \
+  [get_bd_pins p2p_pl_noc/aclk0] \
   [get_bd_pins axi_noc_0/aclk0] \
   [get_bd_pins rst_spine_sync/slowest_sync_clk]
 
@@ -739,6 +766,52 @@ if {$slash_ctrl} {
   connect_bd_net [get_bd_pins ctrl_rst_one/dout] [get_bd_pins rst_ctrl_sync/dcm_locked]
   connect_bd_net [get_bd_pins ctrl_rst_zero/dout] [get_bd_pins rst_ctrl_sync/aux_reset_in] [get_bd_pins rst_ctrl_sync/mb_debug_sys_rst]
 }
+
+# === P2P PL Fast Window (PF3 BAR4: S_P2P_PL_INI -> p2p_pl_noc -> p2p_pl_sc) ===
+set p2p_pl_sc [ create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 p2p_pl_sc ]
+set_property -dict [list \
+  CONFIG.NUM_CLKS {1} \
+  CONFIG.NUM_SI   {1} \
+  CONFIG.NUM_MI   {2} \
+] $p2p_pl_sc
+connect_bd_net [get_bd_pins p2p_pl_sc/aclk]    [get_bd_pins user_clk]
+connect_bd_net [get_bd_pins p2p_pl_sc/aresetn] [get_bd_pins ilreduced_logic_0/Res]
+connect_bd_intf_net [get_bd_intf_pins p2p_pl_noc/M00_AXI] [get_bd_intf_pins p2p_pl_sc/S00_AXI]
+
+set {{ p2p_pl_anchor_name|default('p2p_pl_window_anchor') }} [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio:2.0 {{ p2p_pl_anchor_name|default('p2p_pl_window_anchor') }} ]
+set_property -dict [list \
+  CONFIG.C_ALL_OUTPUTS {1} \
+  CONFIG.C_GPIO_WIDTH  {1} \
+  CONFIG.C_IS_DUAL     {0} \
+] [get_bd_cells {{ p2p_pl_anchor_name|default('p2p_pl_window_anchor') }}]
+connect_bd_net [get_bd_pins {{ p2p_pl_anchor_name|default('p2p_pl_window_anchor') }}/s_axi_aclk]    [get_bd_pins user_clk]
+connect_bd_net [get_bd_pins {{ p2p_pl_anchor_name|default('p2p_pl_window_anchor') }}/s_axi_aresetn] [get_bd_pins ilreduced_logic_0/Res]
+connect_bd_intf_net [get_bd_intf_pins p2p_pl_sc/M01_AXI] [get_bd_intf_pins {{ p2p_pl_anchor_name|default('p2p_pl_window_anchor') }}/S_AXI]
+
+{% if p2p_mbox_enabled|default(false) %}
+set {{ p2p_mbox_inst }} [ create_bd_cell -type ip -vlnv {{ p2p_mbox_vlnv }} {{ p2p_mbox_inst }} ]
+connect_bd_net [get_bd_pins {{ p2p_mbox_inst }}/aclk]    [get_bd_pins user_clk]
+connect_bd_net [get_bd_pins {{ p2p_mbox_inst }}/aresetn] [get_bd_pins ilreduced_logic_0/Res]
+connect_bd_intf_net [get_bd_intf_pins p2p_pl_sc/M00_AXI] [get_bd_intf_pins {{ p2p_mbox_inst }}/s_axi]
+{% if not p2p_mbox_out_connected|default(false) %}
+connect_bd_net [get_bd_pins xlconstant_0/dout] [get_bd_pins {{ p2p_mbox_inst }}/axis_out_tready]
+{% endif %}
+{% else %}
+set {{ p2p_pl_default_uram_ctrl|default('p2p_pl_default_uram_ctrl') }} [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl:4.1 {{ p2p_pl_default_uram_ctrl|default('p2p_pl_default_uram_ctrl') }} ]
+set_property -dict [list \
+  CONFIG.DATA_WIDTH       {512} \
+  CONFIG.SINGLE_PORT_BRAM {1} \
+] [get_bd_cells {{ p2p_pl_default_uram_ctrl|default('p2p_pl_default_uram_ctrl') }}]
+set {{ p2p_pl_default_uram_mem|default('p2p_pl_default_uram') }} [ create_bd_cell -type ip -vlnv xilinx.com:ip:emb_mem_gen:1.0 {{ p2p_pl_default_uram_mem|default('p2p_pl_default_uram') }} ]
+set_property -dict [list \
+  CONFIG.MEMORY_PRIMITIVE {URAM} \
+  CONFIG.MEMORY_TYPE      {Single_Port_RAM} \
+] [get_bd_cells {{ p2p_pl_default_uram_mem|default('p2p_pl_default_uram') }}]
+connect_bd_net [get_bd_pins {{ p2p_pl_default_uram_ctrl|default('p2p_pl_default_uram_ctrl') }}/s_axi_aclk]    [get_bd_pins user_clk]
+connect_bd_net [get_bd_pins {{ p2p_pl_default_uram_ctrl|default('p2p_pl_default_uram_ctrl') }}/s_axi_aresetn] [get_bd_pins ilreduced_logic_0/Res]
+connect_bd_intf_net [get_bd_intf_pins p2p_pl_sc/M00_AXI] [get_bd_intf_pins {{ p2p_pl_default_uram_ctrl|default('p2p_pl_default_uram_ctrl') }}/S_AXI]
+connect_bd_intf_net [get_bd_intf_pins {{ p2p_pl_default_uram_ctrl|default('p2p_pl_default_uram_ctrl') }}/BRAM_PORTA] [get_bd_intf_pins {{ p2p_pl_default_uram_mem|default('p2p_pl_default_uram') }}/BRAM_PORTA]
+{% endif %}
 
 # === Instantiate kernel IPs ===
 {% for name, inst in instances.items() %}
@@ -1189,7 +1262,7 @@ proc slash_pipe_rst {inst} {
     return [get_bd_pins ilreduced_logic_0/Res]
 }
 proc slash_cfg {pin key {dflt 0}} {
-    set v [get_property CONFIG.$key $pin]
+    set v [get_property -quiet CONFIG.$key $pin]
     if {$v eq ""} { return $dflt }
     return $v
 }
@@ -1223,7 +1296,9 @@ proc slash_pipe_kernel_masters {kernels} {
             incr n
         }
         # Streams: every stream a kernel drives, and every stream into a kernel from outside the
-        # kernels (a network port); a kernel-to-kernel stream gets one pipe, at its source.
+        # kernels (a network port or p2p_mbox); a kernel-to-kernel stream gets one pipe, at its
+        # source, even when an axis_data_fifo sits between the two kernels or the source kernel
+        # has already been piped earlier in this loop.
         foreach sp [get_bd_intf_pins -quiet -of_objects $cell -filter {VLNV =~ "xilinx.com:interface:axis_rtl:*"}] {
             set net [get_bd_intf_nets -quiet -of_objects $sp]
             if {$net eq ""} { continue }
@@ -1231,19 +1306,55 @@ proc slash_pipe_kernel_masters {kernels} {
             if {$mode eq "Master"} {
                 set src $sp
                 set dst [get_bd_intf_pins -quiet -of_objects $net -filter {MODE == Slave}]
+                if {$dst ne "" && [string match "amd.com:slash:axis_pipe:*" [get_property -quiet VLNV [get_bd_cells -quiet -of_objects $dst]]]} {
+                    continue
+                }
                 if {$dst eq ""} { set dst [get_bd_intf_ports -quiet -of_objects $net] }
             } else {
-                set src [get_bd_intf_pins -quiet -of_objects $net -filter {MODE == Master}]
-                if {$src ne "" && [lsearch -exact $kernels [get_property NAME [get_bd_cells -quiet -of_objects $src]]] >= 0} { continue }
-                if {$src eq ""} { set src [get_bd_intf_ports -quiet -of_objects $net] }
+                # Walk upstream across any unpropagated axis_data_fifo to the true stream source:
+                # skip if that source is a kernel (or an axis_pipe already inserted on the stream);
+                # otherwise pipe right at the external source, whose static interface parameters
+                # are already valid before validate_bd_design propagates into any FIFO.
+                set cur_net $net
                 set dst $sp
+                set src [get_bd_intf_pins -quiet -of_objects $cur_net -filter {MODE == Master}]
+                set skip 0
+                while {$src ne ""} {
+                    set src_cell [get_bd_cells -quiet -of_objects $src]
+                    if {$src_cell eq ""} { break }
+                    set src_vlnv [get_property -quiet VLNV $src_cell]
+                    if {[lsearch -exact $kernels [get_property NAME $src_cell]] >= 0 ||
+                        [string match "amd.com:slash:axis_pipe:*" $src_vlnv]} {
+                        set skip 1
+                        break
+                    }
+                    if {![string match "xilinx.com:ip:axis_data_fifo:*" $src_vlnv]} {
+                        break
+                    }
+                    set fifo_in [get_bd_intf_pins -quiet -of_objects $src_cell -filter {MODE == Slave}]
+                    set cur_net [get_bd_intf_nets -quiet -of_objects $fifo_in]
+                    if {$cur_net eq ""} {
+                        set skip 1
+                        break
+                    }
+                    set dst $fifo_in
+                    set src [get_bd_intf_pins -quiet -of_objects $cur_net -filter {MODE == Master}]
+                }
+                if {$skip} { continue }
+                if {$src eq ""} { set src [get_bd_intf_ports -quiet -of_objects $cur_net] }
+                set net $cur_net
             }
             if {$src eq "" || $dst eq ""} { continue }
             set name "spipe_${inst}_[get_property NAME $sp]"
-            set cfg [list CONFIG.TDATA_NUM_BYTES [slash_cfg $src TDATA_NUM_BYTES 1] CONFIG.HAS_TKEEP [slash_cfg $src HAS_TKEEP] \
-                CONFIG.HAS_TSTRB [slash_cfg $src HAS_TSTRB] CONFIG.HAS_TLAST [slash_cfg $src HAS_TLAST] \
-                CONFIG.TUSER_WIDTH [slash_cfg $src TUSER_WIDTH] CONFIG.TID_WIDTH [slash_cfg $src TID_WIDTH] \
-                CONFIG.TDEST_WIDTH [slash_cfg $src TDEST_WIDTH] CONFIG.STAGES 2]
+            set cfg [list \
+                CONFIG.TDATA_NUM_BYTES [slash_cfg $src TDATA_NUM_BYTES [slash_cfg $sp TDATA_NUM_BYTES 1]] \
+                CONFIG.HAS_TKEEP [slash_cfg $src HAS_TKEEP [slash_cfg $sp HAS_TKEEP]] \
+                CONFIG.HAS_TSTRB [slash_cfg $src HAS_TSTRB [slash_cfg $sp HAS_TSTRB]] \
+                CONFIG.HAS_TLAST [slash_cfg $src HAS_TLAST [slash_cfg $sp HAS_TLAST]] \
+                CONFIG.TUSER_WIDTH [slash_cfg $src TUSER_WIDTH [slash_cfg $sp TUSER_WIDTH]] \
+                CONFIG.TID_WIDTH [slash_cfg $src TID_WIDTH [slash_cfg $sp TID_WIDTH]] \
+                CONFIG.TDEST_WIDTH [slash_cfg $src TDEST_WIDTH [slash_cfg $sp TDEST_WIDTH]] \
+                CONFIG.STAGES 2]
             delete_bd_objs $net
             set p [create_bd_cell -type ip -vlnv amd.com:slash:axis_pipe:1.0 $name]
             set_property -dict $cfg $p
@@ -1278,6 +1389,11 @@ connect_bd_intf_net [get_bd_intf_pins {{ debug_axis_ila_name }}/{{ s.slot_pin }}
 # === AXI-Lite address map ===
 {% for a in axilite_addr %}
 assign_bd_address -offset {{ "0x%012X"|format(a.offset) }} -range {{ "0x%08X"|format(a.range)  }} -target_address_space [get_bd_addr_spaces {{ a.addr_space }}] [get_bd_addr_segs {{ a.inst }}/{{ a.busif }}/{{ a.segment }}] -force
+{% endfor %}
+
+# === P2P PL window address map ===
+{% for a in p2p_pl_addr|default([]) %}
+assign_bd_address -offset {{ "0x%012X"|format(a.offset) }} -range {{ "0x%08X"|format(a.range) }} -target_address_space [get_bd_addr_spaces {{ a.addr_space }}] [get_bd_addr_segs {{ a.inst }}/{{ a.busif }}/{{ a.segment }}] -force
 {% endfor %}
 
 # === Assign all other addresses ===

@@ -29,6 +29,7 @@ import importlib.resources as resources
 from slashkit.emit.render import render_template
 from slashkit.emit.hw.user_region.addr_ctx import build_axilite_address_context
 from slashkit.emit.hw.service_region.stream_ctx import build_stream_connect_context
+from slashkit.emit.hw.user_region.p2p_mbox_ctx import build_p2p_mbox_context
 from slashkit.emit.metadata.system_map_ctx import build_system_map_context, resolve_system_map_clock
 from slashkit.core.command_config import LinkerConfiguration
 
@@ -249,8 +250,18 @@ def generate_sim_tcl(config: LinkerConfiguration) -> None:
         }
 
     # 4) Build template context
+    p2p_ctx = build_p2p_mbox_context(
+        instances,
+        streams,
+        shell_type=config.shell_type.value,
+        clock_pin="clk",
+        reset_pin="rst",
+    )
+
     axilite_ports, axifull_ports, clock_ports, reset_ports = _collect_ports(
         instances)
+    if p2p_ctx["p2p_mbox_enabled"]:
+        axifull_ports.append((p2p_ctx["p2p_mbox_inst"], "m_axi_host"))
 
     kernels_ctx = []
     for iname in sorted(instances.keys()):
@@ -275,7 +286,21 @@ def generate_sim_tcl(config: LinkerConfiguration) -> None:
             "rename_prefix": f"{top_mod}_",
         })
 
+    extra_ctrl_slaves = []
+    sim_ctrl_anchor_enabled = False
     axilite_endpoints = [f"{iname}/{pname}" for iname, pname in axilite_ports]
+    if not axilite_endpoints:
+        sim_ctrl_anchor_enabled = True
+        axilite_endpoints.append("sim_ctrl_anchor/S_AXI")
+        extra_ctrl_slaves.append({
+            "dst_pin": "sim_ctrl_anchor/S_AXI",
+            "inst": "sim_ctrl_anchor",
+            "busif": "S_AXI",
+            "segment": "Reg",
+            "range": 0x0001_0000,
+            "offset": 0x0202_07FF_0000,
+        })
+
     axilite_sc_ctx = _build_fanout_tree(
         axilite_endpoints,
         max_mi=16,
@@ -295,8 +320,9 @@ def generate_sim_tcl(config: LinkerConfiguration) -> None:
     ]
     mem_sc_num_si = 1 + len(mem_roots_ctx)
 
-    stream_ctx = build_stream_connect_context(instances, streams)
-    axis_streams_ctx = []
+    stream_ctx = build_stream_connect_context(
+        instances, p2p_ctx["streams_leftover"])
+    axis_streams_ctx = list(p2p_ctx["p2p_mbox_streams"])
     for s in stream_ctx.get("axis_streams", []):
         axis_streams_ctx.append({
             **s,
@@ -310,6 +336,7 @@ def generate_sim_tcl(config: LinkerConfiguration) -> None:
         addr_space="S_AXILITE_INI",
         base_offset=0x0202_0000_0000,
         min_align=0x0001_0000,
+        extra_slaves=extra_ctrl_slaves,
     )
     axilite_addr_ctx = []
     for item in axilite_ctx.get("axilite_addr", []):
@@ -349,6 +376,11 @@ def generate_sim_tcl(config: LinkerConfiguration) -> None:
             "reset_ports": [f"{iname}/{pname}" for iname, pname in reset_ports],
             "axis_streams": axis_streams_ctx,
             "axilite_addr": axilite_addr_ctx,
+            "sim_ctrl_anchor_enabled": sim_ctrl_anchor_enabled,
+            "p2p_mbox_enabled": p2p_ctx["p2p_mbox_enabled"],
+            "p2p_mbox_inst": p2p_ctx["p2p_mbox_inst"],
+            "p2p_mbox_vlnv": p2p_ctx["p2p_mbox_vlnv"],
+            "p2p_mbox_out_connected": p2p_ctx["p2p_mbox_out_connected"],
         },
     )
     logger.info("Rendered simulation Tcl to %s", sim_out)

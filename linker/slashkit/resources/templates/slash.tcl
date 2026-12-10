@@ -1569,7 +1569,7 @@ proc slash_pipe_rst {inst} {
     return [get_bd_pins ilreduced_logic_0/Res]
 }
 proc slash_cfg {pin key {dflt 0}} {
-    set v [get_property CONFIG.$key $pin]
+    set v [get_property -quiet CONFIG.$key $pin]
     if {$v eq ""} { return $dflt }
     return $v
 }
@@ -1603,7 +1603,9 @@ proc slash_pipe_kernel_masters {kernels} {
             incr n
         }
         # Streams: every stream a kernel drives, and every stream into a kernel from outside the
-        # kernels (a network port); a kernel-to-kernel stream gets one pipe, at its source.
+        # kernels (a network port or p2p_mbox); a kernel-to-kernel stream gets one pipe, at its
+        # source, even when an axis_data_fifo sits between the two kernels or the source kernel
+        # has already been piped earlier in this loop.
         foreach sp [get_bd_intf_pins -quiet -of_objects $cell -filter {VLNV =~ "xilinx.com:interface:axis_rtl:*"}] {
             set net [get_bd_intf_nets -quiet -of_objects $sp]
             if {$net eq ""} { continue }
@@ -1611,19 +1613,55 @@ proc slash_pipe_kernel_masters {kernels} {
             if {$mode eq "Master"} {
                 set src $sp
                 set dst [get_bd_intf_pins -quiet -of_objects $net -filter {MODE == Slave}]
+                if {$dst ne "" && [string match "amd.com:slash:axis_pipe:*" [get_property -quiet VLNV [get_bd_cells -quiet -of_objects $dst]]]} {
+                    continue
+                }
                 if {$dst eq ""} { set dst [get_bd_intf_ports -quiet -of_objects $net] }
             } else {
-                set src [get_bd_intf_pins -quiet -of_objects $net -filter {MODE == Master}]
-                if {$src ne "" && [lsearch -exact $kernels [get_property NAME [get_bd_cells -quiet -of_objects $src]]] >= 0} { continue }
-                if {$src eq ""} { set src [get_bd_intf_ports -quiet -of_objects $net] }
+                # Walk upstream across any unpropagated axis_data_fifo to the true stream source:
+                # skip if that source is a kernel (or an axis_pipe already inserted on the stream);
+                # otherwise pipe right at the external source, whose static interface parameters
+                # are already valid before validate_bd_design propagates into any FIFO.
+                set cur_net $net
                 set dst $sp
+                set src [get_bd_intf_pins -quiet -of_objects $cur_net -filter {MODE == Master}]
+                set skip 0
+                while {$src ne ""} {
+                    set src_cell [get_bd_cells -quiet -of_objects $src]
+                    if {$src_cell eq ""} { break }
+                    set src_vlnv [get_property -quiet VLNV $src_cell]
+                    if {[lsearch -exact $kernels [get_property NAME $src_cell]] >= 0 ||
+                        [string match "amd.com:slash:axis_pipe:*" $src_vlnv]} {
+                        set skip 1
+                        break
+                    }
+                    if {![string match "xilinx.com:ip:axis_data_fifo:*" $src_vlnv]} {
+                        break
+                    }
+                    set fifo_in [get_bd_intf_pins -quiet -of_objects $src_cell -filter {MODE == Slave}]
+                    set cur_net [get_bd_intf_nets -quiet -of_objects $fifo_in]
+                    if {$cur_net eq ""} {
+                        set skip 1
+                        break
+                    }
+                    set dst $fifo_in
+                    set src [get_bd_intf_pins -quiet -of_objects $cur_net -filter {MODE == Master}]
+                }
+                if {$skip} { continue }
+                if {$src eq ""} { set src [get_bd_intf_ports -quiet -of_objects $cur_net] }
+                set net $cur_net
             }
             if {$src eq "" || $dst eq ""} { continue }
             set name "spipe_${inst}_[get_property NAME $sp]"
-            set cfg [list CONFIG.TDATA_NUM_BYTES [slash_cfg $src TDATA_NUM_BYTES 1] CONFIG.HAS_TKEEP [slash_cfg $src HAS_TKEEP] \
-                CONFIG.HAS_TSTRB [slash_cfg $src HAS_TSTRB] CONFIG.HAS_TLAST [slash_cfg $src HAS_TLAST] \
-                CONFIG.TUSER_WIDTH [slash_cfg $src TUSER_WIDTH] CONFIG.TID_WIDTH [slash_cfg $src TID_WIDTH] \
-                CONFIG.TDEST_WIDTH [slash_cfg $src TDEST_WIDTH] CONFIG.STAGES 2]
+            set cfg [list \
+                CONFIG.TDATA_NUM_BYTES [slash_cfg $src TDATA_NUM_BYTES [slash_cfg $sp TDATA_NUM_BYTES 1]] \
+                CONFIG.HAS_TKEEP [slash_cfg $src HAS_TKEEP [slash_cfg $sp HAS_TKEEP]] \
+                CONFIG.HAS_TSTRB [slash_cfg $src HAS_TSTRB [slash_cfg $sp HAS_TSTRB]] \
+                CONFIG.HAS_TLAST [slash_cfg $src HAS_TLAST [slash_cfg $sp HAS_TLAST]] \
+                CONFIG.TUSER_WIDTH [slash_cfg $src TUSER_WIDTH [slash_cfg $sp TUSER_WIDTH]] \
+                CONFIG.TID_WIDTH [slash_cfg $src TID_WIDTH [slash_cfg $sp TID_WIDTH]] \
+                CONFIG.TDEST_WIDTH [slash_cfg $src TDEST_WIDTH [slash_cfg $sp TDEST_WIDTH]] \
+                CONFIG.STAGES 2]
             delete_bd_objs $net
             set p [create_bd_cell -type ip -vlnv amd.com:slash:axis_pipe:1.0 $name]
             set_property -dict $cfg $p

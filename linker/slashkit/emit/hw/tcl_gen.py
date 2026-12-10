@@ -37,6 +37,7 @@ from slashkit.emit.hw.user_region.terminator_ctx import build_host_noc_terminato
 from slashkit.emit.hw.user_region.debug_ctx import build_system_ila_debug_context, build_debug_hub_slaves
 from slashkit.emit.hw.service_region.network_ctx import build_network_axis_context
 from slashkit.emit.hw.service_region.stream_ctx import build_stream_connect_context
+from slashkit.emit.hw.user_region.p2p_mbox_ctx import build_p2p_mbox_context
 from slashkit.emit.hw.user_region.host_ctx import build_host_smartconnect_context
 from slashkit.emit.hw.user_region.addr_ctx import build_axilite_address_context
 from slashkit.emit.hw.user_region.anchor_ctx import (
@@ -276,8 +277,23 @@ def generate_tcl(config: LinkerConfiguration) -> None:
     anchor_slaves = build_window_anchor_slaves(_AXILITE_BASE)
     control_slaves = hub_slaves + anchor_slaves
 
+    p2p_ctx = build_p2p_mbox_context(
+        instances,
+        streams,
+        shell_type=config.shell_type.value,
+        clock_pin="user_clk",
+        reset_pin="ilreduced_logic_0/Res",
+    )
+
     ctx = build_kernel_add_context(instances)
     ctx.update(build_noc_guard_context(instances))
+    if p2p_ctx["p2p_mbox_enabled"]:
+        ctx["noc_guards"].append({
+            "name": f"guard_{p2p_ctx['p2p_mbox_inst']}_m_axi_host",
+            "src_pin": f"{p2p_ctx['p2p_mbox_inst']}/m_axi_host",
+            "clk_pin": f"{p2p_ctx['p2p_mbox_inst']}/aclk",
+            "rst_pin": "ilreduced_logic_0/Res",
+        })
     ctx.update(build_data_width_param_context(instances))
     ctx.update(build_axilite_smartconnect_context(
         instances, extra_slaves=[s["dst_pin"] for s in control_slaves]))
@@ -285,10 +301,16 @@ def generate_tcl(config: LinkerConfiguration) -> None:
     ctx.update(build_ddr_smartconnect_context(instances, max_si=16))
     ctx.update(build_mem_smartconnect_context(
         instances, num_mem_ports=8, max_si=16))
-    ctx.update(build_host_smartconnect_context(instances, bd, max_si=16))
+    ctx.update(build_host_smartconnect_context(
+        instances,
+        bd,
+        max_si=16,
+        extra_sources=p2p_ctx["p2p_mbox_host_sources"],
+    ))
     if config.shell_type == ShellType.SERVICE:
         ctx.update(build_virt_smartconnect_context(instances, bd, max_si=16))
-        net_ctx = build_network_axis_context(instances, streams, cfg.net)
+        net_ctx = build_network_axis_context(
+            instances, p2p_ctx["streams_leftover"], cfg.net)
         ctx.update(
             {
                 # inst.AXIS -> /dcmac_axis_noc_k/S00_AXIS
@@ -309,8 +331,9 @@ def generate_tcl(config: LinkerConfiguration) -> None:
         ctx["dcmac_rx_tready_tie_pins"] = [
             f"dcmac_axis_noc_s_{i}/M00_AXIS_tready" for i in dcmac_rx_tready_tie_slots
         ]
-        ctx.update(build_stream_connect_context(
-            instances, net_ctx["streams_leftover"]))
+        stream_ctx = build_stream_connect_context(
+            instances, net_ctx["streams_leftover"])
+        ctx["axis_streams"] = stream_ctx["axis_streams"]
     else:  # COMPUTE — no DCMAC / stream fabric, no VIRT
         ctx["virt_direct"] = []
         ctx["virt_smart_nodes"] = []
@@ -318,7 +341,15 @@ def generate_tcl(config: LinkerConfiguration) -> None:
         ctx["axis_to_fabric"] = []
         ctx["axis_from_fabric"] = []
         ctx["dcmac_rx_tready_tie_pins"] = []
-        ctx.update(build_stream_connect_context(instances, streams))
+        stream_ctx = build_stream_connect_context(
+            instances, p2p_ctx["streams_leftover"])
+        ctx["axis_streams"] = (
+            p2p_ctx["p2p_mbox_streams"] + stream_ctx["axis_streams"]
+        )
+
+    for k, v in p2p_ctx.items():
+        if k != "streams_leftover":
+            ctx[k] = v
 
     used_targets = _collect_used_targets(ctx)
 
